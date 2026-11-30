@@ -61,6 +61,28 @@ replaceOnce(
   '      formData.url = defaultBackendURL.value\n      formData.secret = defaultBackendSecret.value',
 )
 
+// The kernel may still be starting when the dashboard is opened (the control
+// server listens on 8080 seconds before mihomo binds 9090). Probe the default
+// backend a few times before falling back to the manual connect form so a
+// fresh deployment never greets the user with an empty connect page.
+replaceOnce(
+  useConnect,
+  `      const ok = await connect(formData.url, formData.secret, {
+        silent: true,
+        shouldNavigate,
+      })`,
+  `      let ok = false
+      for (let attempt = 0; attempt < 5 && !ok; attempt++) {
+        if (attempt > 0)
+          await new Promise((resolve) => setTimeout(resolve, 1500))
+        ok = await connect(formData.url, formData.secret, {
+          silent: true,
+          shouldNavigate,
+        })
+        if (!ok && shouldNavigate && !shouldNavigate()) break
+      }`,
+)
+
 // ---- AIO kernel geodata -------------------------------------------------
 // The default MetaCubeX release URLs live on GitHub, which is slow/blocked on
 // some LANs. Pin the runtime geox URLs to jsDelivr and force dat mode so the

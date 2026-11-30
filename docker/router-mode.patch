@@ -86,14 +86,41 @@ index 201c7a3..649f402 100644
    return agentSingleton
  }
 diff --git a/apps/server/plugins/boot-kernel.ts b/apps/server/plugins/boot-kernel.ts
-index 8e4fbf7..68b0325 100644
+index 8e4fbf7..e7653a8 100644
 --- a/apps/server/plugins/boot-kernel.ts
 +++ b/apps/server/plugins/boot-kernel.ts
-@@ -13,10 +13,22 @@ import { getAgent } from '../lib/supervisor'
+@@ -1,6 +1,25 @@
++import { copyFileSync, existsSync, mkdirSync } from 'node:fs'
++import { join } from 'node:path'
+ import { defineNitroPlugin } from 'nitropack/runtime'
+ import { getAgent } from '../lib/supervisor'
+ 
++// The image ships country.mmdb. Copy it into the data volume when the volume
++// predates it (upgrades) so `mihomo -t` never downloads it from GitHub.
++const DATA_DIR = process.env.DATA_DIR || '/data'
++const GEODATA_FALLBACK = '/opt/aio/geodata/country.mmdb'
++
++function ensureGeodata(): void {
++  try {
++    const target = join(DATA_DIR, 'country.mmdb')
++    if (existsSync(target) || !existsSync(GEODATA_FALLBACK)) return
++    mkdirSync(DATA_DIR, { recursive: true })
++    copyFileSync(GEODATA_FALLBACK, target)
++    console.log('[geodata] installed country.mmdb into', DATA_DIR)
++  } catch (error) {
++    console.error('[geodata] install failed:', error)
++  }
++}
++
+ // All-in-One server: Nitro is otherwise lazy — the agent only acts on
+ // /api/control requests — so without this the bundled mihomo never spawns and
+ // CLASH_API_PORT / MIXED_PORT stay closed. The container then can't keep the
+@@ -13,10 +32,23 @@ import { getAgent } from '../lib/supervisor'
  // active config (external-controller/secret/mixed-port) and mihomo runs on its
  // defaults — enough for the dashboard to connect; importing a profile restarts it.
  export default defineNitroPlugin(() => {
 -  const { supervisor, scheduler } = getAgent()
++  ensureGeodata()
 +  const { supervisor, scheduler, routerController } = getAgent()
 +
 +  // Router mode rebuilds the managed base/provider caches before the kernel
@@ -619,6 +646,22 @@ index 6d05867..63e5624 100644
 +    routerController,
    }
  }
+diff --git a/packages/agent/src/profiles.ts b/packages/agent/src/profiles.ts
+index fc3dc1b..08e14b2 100644
+--- a/packages/agent/src/profiles.ts
++++ b/packages/agent/src/profiles.ts
+@@ -76,7 +76,10 @@ export class SubscriptionFetchError extends Error {
+ export function createProfileStore(opts: ProfileStoreOptions): ProfileStore {
+   const { dir, activeConfigPath, scriptRunner } = opts
+   const doFetch = opts.fetch ?? fetch
+-  const subscriptionTimeoutMs = opts.subscriptionTimeoutMs ?? 30_000
++  // Slow subscription endpoints (Cloudflare Workers serving a ~700 KB YAML
++  // over a home uplink) routinely need 15–30 s; the old 30 s cap turned
++  // those into a hard "subscription fetch timed out" on import and refresh.
++  const subscriptionTimeoutMs = opts.subscriptionTimeoutMs ?? 120_000
+   const idGen = opts.idGen ?? (() => randomUUID())
+   const indexPath = join(dir, 'index.json')
+   const statePath = join(dir, 'state.json')
 diff --git a/packages/agent/src/router.test.ts b/packages/agent/src/router.test.ts
 new file mode 100644
 index 0000000..1698b88
@@ -1269,10 +1312,10 @@ index 0000000..1698b88
 +})
 diff --git a/packages/agent/src/router.ts b/packages/agent/src/router.ts
 new file mode 100644
-index 0000000..5eafa07
+index 0000000..0e59604
 --- /dev/null
 +++ b/packages/agent/src/router.ts
-@@ -0,0 +1,720 @@
+@@ -0,0 +1,807 @@
 +// packages/agent/src/router.ts
 +import type {
 +  KernelState,
@@ -1522,6 +1565,17 @@ index 0000000..5eafa07
 +
 +  const rules = [
 +    ...excludes.map((cidr) => `IP-CIDR,${cidr},DIRECT,no-resolve`),
++    // RustDesk's rendezvous and relay ports are UDP-first, and the proxy nodes
++    // used here (vless/ws) cannot carry UDP: routed through the tunnel the app
++    // registers nothing and the remote side is unreachable. Keep the service on
++    // the direct path; these entries must precede GEOIP so the ports bypass the
++    // proxy regardless of the destination.
++    'DST-PORT,21115,DIRECT',
++    'DST-PORT,21116,DIRECT',
++    'DST-PORT,21117,DIRECT',
++    'DST-PORT,21118,DIRECT',
++    'DST-PORT,21119,DIRECT',
++    'DOMAIN-SUFFIX,rustdesk.com,DIRECT',
 +    'GEOIP,CN,DIRECT',
 +    `MATCH,${ROUTER_MAIN_GROUP}`,
 +  ]
@@ -1812,6 +1866,73 @@ index 0000000..5eafa07
 +    }
 +  }
 +
++  // Manual (select) groups default to the first proxy of their provider,
++  // which is arbitrary and often dead: the dashboard shows no latency and
++  // traffic black-holes until the user picks a node by hand. Probe the
++  // freshly imported group once and pin its fastest responsive node.
++  async function selectHealthyNode(
++    groupName: string,
++    providerName: string,
++  ): Promise<void> {
++    const state = supervisor.getState()
++    if (state.status !== 'running') return
++    const base = controllerBaseUrl(state.externalController)
++    if (!base) return
++    const headers: Record<string, string> = {}
++    if (state.secret) headers.Authorization = `Bearer ${state.secret}`
++
++    try {
++      const listRes = await doFetch(`${base}/providers/proxies`, {
++        headers,
++        signal: AbortSignal.timeout(10_000),
++      })
++      if (!listRes.ok) return
++      const list = (await listRes.json()) as {
++        providers?: Record<string, { proxies?: Array<{ name: string }> }>
++      }
++      const nodes = list.providers?.[providerName]?.proxies ?? []
++      if (nodes.length === 0) return
++
++      const testURL = encodeURIComponent(ROUTER_TEST_URL)
++      const probes = await Promise.all(
++        nodes.slice(0, 30).map(async (node) => {
++          try {
++            const res = await doFetch(
++              `${base}/proxies/${encodeURIComponent(node.name)}/delay?url=${testURL}&timeout=5000`,
++              { headers, signal: AbortSignal.timeout(15_000) },
++            )
++            if (!res.ok) return undefined
++            const body = (await res.json()) as { delay?: number }
++            return typeof body.delay === 'number' && body.delay > 0
++              ? { name: node.name, delay: body.delay }
++              : undefined
++          } catch {
++            return undefined
++          }
++        }),
++      )
++      const best = probes
++        .filter((probe): probe is { name: string; delay: number } => !!probe)
++        .sort((a, b) => a.delay - b.delay)[0]
++      if (!best) return
++
++      const selected = await doFetch(
++        `${base}/proxies/${encodeURIComponent(groupName)}`,
++        {
++          method: 'PUT',
++          headers: { ...headers, 'Content-Type': 'application/json' },
++          body: JSON.stringify({ name: best.name }),
++          signal: AbortSignal.timeout(10_000),
++        },
++      )
++      if (selected.ok) {
++        console.log(`[router] ${groupName}: selected ${best.name} (${best.delay}ms)`)
++      }
++    } catch (error) {
++      console.warn('[router] auto-select failed:', error)
++    }
++  }
++
 +  async function applySnapshot(
 +    reason: string,
 +    options: { restart: boolean },
@@ -1969,6 +2090,15 @@ index 0000000..5eafa07
 +          )
 +        }
 +        await applySnapshot('import', { restart: true })
++        // Best-effort: pin a responsive node so the manual group is usable
++        // right away. Never let this affect the import result.
++        try {
++          const snapshot = await collectSnapshot()
++          const spec = snapshot.sources.find((source) => source.id === id)
++          if (spec) void selectHealthyNode(spec.groupName, spec.providerName)
++        } catch {
++          // ignore
++        }
 +      })
 +    },
 +
@@ -1993,6 +2123,167 @@ index 0000000..5eafa07
 +
 +  return controller
 +}
+diff --git a/packages/agent/src/supervisor.ts b/packages/agent/src/supervisor.ts
+index 7faa9fe..92f0aad 100644
+--- a/packages/agent/src/supervisor.ts
++++ b/packages/agent/src/supervisor.ts
+@@ -28,6 +28,10 @@ export type CreateSupervisorOptions = SupervisorOptions & {
+   externalController?: string
+   secret?: string
+   mixedPort?: number // optional: injected as `mixed-port:` into the active YAML before spawn
++  /** Extra spawn attempts after a missed readiness window (default 3). */
++  startRetries?: number
++  /** Delay between readiness retries in milliseconds (default 1000). */
++  startRetryDelayMs?: number
+ }
+ 
+ // Tiny async mutex: serializes lifecycle ops so two tabs can't double-spawn.
+@@ -67,6 +71,12 @@ export function createSupervisor(
+   const clearTimer = deps.clearTimer ?? ((h) => clearTimeout(h))
+ 
+   const startTimeoutMs = opts.startTimeoutMs ?? 10_000
++  // A spawned kernel can miss the readiness window while the previous
++  // instance is still releasing the controller port: mihomo logs the bind
++  // failure but keeps running, so pollReady never succeeds. Retry the spawn
++  // instead of parking the whole deployment in `errored`.
++  const startRetries = opts.startRetries ?? 3
++  const startRetryDelayMs = opts.startRetryDelayMs ?? 1_000
+   const stopTimeoutMs = opts.stopTimeoutMs ?? 5_000
+   // `mihomo -t` may synchronously download missing GEO data on a fresh homeDir.
+   // Mihomo gives each download up to 90s and may initialize multiple GEO assets
+@@ -257,60 +267,81 @@ export function createSupervisor(
+   async function doStart(): Promise<KernelState> {
+     if (state.status === 'running' || state.status === 'starting')
+       return { ...state }
+-    // A (re)start clears the intentional-stop flag so a later crash is detectable.
+-    intentionalStop = false
+-    setState({
+-      status: 'starting',
+-      pid: undefined,
+-      version: undefined,
+-      lastError: undefined,
+-      lastExitCode: undefined,
+-    })
+-
+-    await injectClashConfig()
+-
+-    const proc = spawn(binaryPath, [
+-      '-d',
+-      opts.homeDir,
+-      '-f',
+-      opts.activeConfigPath,
+-    ])
+-    child = proc
+-    setState({ pid: proc.pid ?? undefined, startedAt: now() })
+-
+-    proc.stdout?.on('data', (c: Buffer) => emitLines('stdout', c))
+-    proc.stderr?.on('data', (c: Buffer) => emitLines('stderr', c))
+-    proc.on('exit', (code: number | null) => {
+-      child = undefined
+-      // This run is over; a stability reset armed for it must not fire later.
+-      cancelStabilityReset()
+-      const wasActive =
+-        state.status === 'starting' || state.status === 'running'
+-      if (wasActive) {
+-        setState({
+-          status: 'errored',
+-          lastExitCode: code,
+-          pid: undefined,
+-        })
+-        // Unexpected crash (not a user stop/restart): auto-restart with backoff
+-        // until maxRestarts is exhausted, then stay errored.
+-        if (!intentionalStop && autoRestart && restartCount < maxRestarts) {
+-          restartCount++
+-          scheduleRestart()
++    // The start phase owns the lifecycle: a crash or a deliberate retry kill
++    // must not arm the crash watchdog. Cleared once the kernel is ready.
++    intentionalStop = true
++
++    const attempts = 1 + startRetries
++    for (let attempt = 1; attempt <= attempts; attempt++) {
++      setState({
++        status: 'starting',
++        pid: undefined,
++        version: undefined,
++        lastError: undefined,
++        lastExitCode: undefined,
++      })
++
++      await injectClashConfig()
++
++      const proc = spawn(binaryPath, [
++        '-d',
++        opts.homeDir,
++        '-f',
++        opts.activeConfigPath,
++      ])
++      child = proc
++      setState({ pid: proc.pid ?? undefined, startedAt: now() })
++
++      proc.stdout?.on('data', (c: Buffer) => emitLines('stdout', c))
++      proc.stderr?.on('data', (c: Buffer) => emitLines('stderr', c))
++      proc.on('exit', (code: number | null) => {
++        child = undefined
++        // This run is over; a stability reset armed for it must not fire later.
++        cancelStabilityReset()
++        const wasActive =
++          state.status === 'starting' || state.status === 'running'
++        if (wasActive) {
++          setState({
++            status: 'errored',
++            lastExitCode: code,
++            pid: undefined,
++          })
++          // Unexpected crash (not a user stop/restart, not an internal retry):
++          // auto-restart with backoff until maxRestarts is exhausted.
++          if (!intentionalStop && autoRestart && restartCount < maxRestarts) {
++            restartCount++
++            scheduleRestart()
++          }
++        } else {
++          setState({ status: 'stopped', lastExitCode: code, pid: undefined })
+         }
+-      } else {
+-        setState({ status: 'stopped', lastExitCode: code, pid: undefined })
++      })
++      proc.on('error', (err: Error) => {
++        setState({ status: 'errored', lastError: err.message })
++      })
++
++      const ready = await pollReady(now() + startTimeoutMs)
++      if (ready) {
++        intentionalStop = false
++        return { ...state }
++      }
++
++      // This attempt failed. `stopping` keeps the exit handler from treating the
++      // kill as a crash, and waiting for the exit guarantees the controller port
++      // is free before the next spawn.
++      if (state.status !== 'errored' && child) {
++        setState({ status: 'stopping' })
++        const current = child
++        const exited = new Promise<void>((resolve) =>
++          current.once('exit', () => resolve()),
++        )
++        killProc('SIGKILL')
++        await Promise.race([exited, sleep(5_000, now)])
+       }
+-    })
+-    proc.on('error', (err: Error) => {
+-      setState({ status: 'errored', lastError: err.message })
+-    })
+-
+-    const ready = await pollReady(now() + startTimeoutMs)
+-    if (!ready && state.status !== 'errored') {
+-      setState({ status: 'errored', lastError: 'ready timeout' })
+-      killProc('SIGKILL')
++      if (attempt < attempts) await sleep(startRetryDelayMs, now)
+     }
++
++    setState({ status: 'errored', lastError: 'ready timeout' })
+     return { ...state }
+   }
+ 
 diff --git a/packages/agent/src/types.ts b/packages/agent/src/types.ts
 index 2bf5a63..2a64137 100644
 --- a/packages/agent/src/types.ts
