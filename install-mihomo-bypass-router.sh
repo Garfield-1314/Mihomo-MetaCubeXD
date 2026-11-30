@@ -572,11 +572,14 @@ case "$HOST_DNS" in
 esac
 
 CONTROL_TOKEN=${CONTROL_TOKEN:-$(read_env_value CONTROL_TOKEN)}
+# The Clash API secret is opt-in: the dashboard is unauthenticated anyway, and a
+# rotating secret invalidates every saved browser backend on reinstall. The
+# default is no secret (LAN-only deployments); export CLASH_SECRET=... to
+# require one.
 CLASH_SECRET=${CLASH_SECRET:-$(read_env_value CLASH_SECRET)}
 TZ=${TZ:-$(read_env_value TZ)}
 TZ=${TZ:-Asia/Shanghai}
 CONTROL_TOKEN=${CONTROL_TOKEN:-$(openssl rand -hex 32)}
-CLASH_SECRET=${CLASH_SECRET:-$(openssl rand -hex 32)}
 
 # A/B upgrade slots. Keep an existing active slot across installer re-runs;
 # upgrades themselves go through aio-ab-upgrade.sh, not this installer.
@@ -1324,7 +1327,13 @@ EOF
 
   systemctl daemon-reload
   systemctl enable --now metacubexd-forward.timer || warn "could not enable forwarding timer"
+  # Apply the rules now instead of waiting for the first timer tick: LAN clients
+  # need forwarding, NAT and the ICMP/UDP bypass as soon as the install ends.
+  systemctl start metacubexd-forward.service || warn "could not apply forwarding rules"
   systemctl enable --now metacubexd-health.timer || warn "could not enable health timer"
+  # Anchor OnUnitActiveSec now; otherwise a re-created timer has no next
+  # elapse until the next boot.
+  systemctl start metacubexd-health.service || warn "could not run the health check"
   systemctl enable --now metacubexd-backup.timer || warn "could not enable backup timer"
   if [[ -f /etc/systemd/system/metacubexd-upgrade-recover.service ]]; then
     systemctl enable metacubexd-upgrade-recover.service ||
@@ -1450,7 +1459,11 @@ else
   echo "Open the dashboard: http://${LAN_IP}:8080"
   echo "The Clash API endpoint is http://${LAN_IP}:9090"
 fi
-echo "Clash API secret: $CLASH_SECRET"
+if [[ -n "$CLASH_SECRET" ]]; then
+  echo "Clash API secret: $CLASH_SECRET"
+else
+  echo "Clash API secret: (none - unauthenticated on the LAN)"
+fi
 echo
 if [[ "$IS_WSL" != true ]]; then
   echo "Bypass-router setup:"

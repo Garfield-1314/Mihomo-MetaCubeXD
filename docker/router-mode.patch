@@ -1312,10 +1312,10 @@ index 0000000..1698b88
 +})
 diff --git a/packages/agent/src/router.ts b/packages/agent/src/router.ts
 new file mode 100644
-index 0000000..0e59604
+index 0000000..d7284df
 --- /dev/null
 +++ b/packages/agent/src/router.ts
-@@ -0,0 +1,807 @@
+@@ -0,0 +1,813 @@
 +// packages/agent/src/router.ts
 +import type {
 +  KernelState,
@@ -1874,6 +1874,12 @@ index 0000000..0e59604
 +    groupName: string,
 +    providerName: string,
 +  ): Promise<void> {
++    // Activation restarts the kernel; wait for it to accept requests before
++    // probing, otherwise the selection silently does nothing.
++    const deadline = Date.now() + 20_000
++    while (supervisor.getState().status !== 'running' && Date.now() < deadline) {
++      await new Promise((resolve) => setTimeout(resolve, 500))
++    }
 +    const state = supervisor.getState()
 +    if (state.status !== 'running') return
 +    const base = controllerBaseUrl(state.externalController)
