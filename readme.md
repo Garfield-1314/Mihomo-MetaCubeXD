@@ -69,6 +69,8 @@ sudo env \
 | `--dns IP` | `--set-ip` 静态 DNS，默认网关 |
 | `--host-dns` | 安装并启用 host DNS timer，指向 mihomo |
 | `--no-host-dns` | 关闭 host DNS 自动管理 |
+| `--host-proxy` | 启用 host shell 代理环境（默认） |
+| `--no-host-proxy` | 禁用并删除 host shell 代理环境 |
 | `--disable-wifi` | `--set-ip` 时持久禁用 Wi-Fi |
 | `--reboot` | 写完静态 IP 后重启 |
 | `--help` | 显示全部参数 |
@@ -95,6 +97,7 @@ sudo env \
 | `ROUTER_MODE` | `1` | 路由器模式 |
 | `TUN_STACK` | `gvisor` | TUN 栈 |
 | `HOST_DNS` | `0` | 宿主机 DNS 自动管理 |
+| `HOST_PROXY` | `1` | 是否自动写入 host shell 代理环境 |
 
 ## 修改 LAN IP / 静态 IP
 
@@ -158,3 +161,48 @@ sudo bash install-mihomo-bypass-router.sh --host-dns --cn \
 ```
 
 `--host-dns` 会安装 `metacubexd-host-dns.service` 和 `metacubexd-host-dns.timer`，每分钟确认 DNS；mihomo 不健康时回退到主路由网关。`--no-host-dns` 可关闭自动管理，设置写入 `/opt/metacubexd/.env` 的 `HOST_DNS`。
+
+## Host 代理（export）
+
+默认启用。安装后写入 `/etc/profile.d/metacubexd-proxy.sh`，新登录 shell 自动带：
+
+```bash
+export http_proxy=http://127.0.0.1:7890
+export https_proxy=http://127.0.0.1:7890
+export all_proxy=socks5h://127.0.0.1:7890
+export no_proxy=localhost,127.0.0.1,::1,<LAN_CIDR>
+```
+
+当前 shell 需要手动加载一次：
+
+```bash
+source /etc/profile.d/metacubexd-proxy.sh
+```
+
+管理：
+
+```bash
+sudo metacubexd-host-proxy on
+sudo metacubexd-host-proxy off
+sudo metacubexd-host-proxy status
+```
+
+已有部署尚未重装时，可以直接运行仓库里的脚本：
+
+```bash
+sudo bash scripts/host-proxy.sh on
+```
+
+安装时关闭：
+
+```bash
+sudo bash install-mihomo-bypass-router.sh --no-host-proxy
+```
+
+说明：
+
+- 只影响读取代理环境变量的程序，例如 `curl`、`wget`、`git`、`npm`
+- `apt`、Docker daemon 和系统级透明代理不受影响
+- `sudo` 默认不继承这些变量，必要时使用 `sudo -E`
+- 非登录 shell 和 systemd 服务不会读取 `/etc/profile.d`
+- mihomo 不可用时，代理命令会失败；可执行 `sudo metacubexd-host-proxy off` 临时关闭

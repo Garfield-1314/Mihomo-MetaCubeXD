@@ -50,6 +50,16 @@ else
   HOST_DNS_SET=0
 fi
 
+# Host shell proxy environment variables (http_proxy/https_proxy/all_proxy).
+# Enabled by default; this only affects programs that read proxy env vars.
+# It does not change routing, apt or Docker daemon configuration.
+if [[ -n "${HOST_PROXY:-}" ]]; then
+  HOST_PROXY_SET=1
+else
+  HOST_PROXY=1
+  HOST_PROXY_SET=0
+fi
+
 # Keep the build away from the router's remaining capacity. These are fixed
 # deliberately: 2 CPUs and 2 GiB are enough for this image and leave headroom
 # for the running system on a Raspberry Pi.
@@ -94,6 +104,8 @@ Options:
   --dns IP              DNS server for --set-ip (default: gateway)
   --host-dns            Point the host resolver at mihomo (opt-in; off by default)
   --no-host-dns         Leave the host resolver untouched
+  --host-proxy          Enable host shell proxy environment (default)
+  --no-host-proxy       Disable and remove the host shell proxy environment
   --disable-wifi        Disable Wi-Fi persistently when --set-ip is used
   --reboot              Reboot after writing the static-IP config
   --help                Show this help
@@ -104,7 +116,7 @@ Environment:
   NUXT_FONTS_DISABLE_REMOTE, SKIP_REGISTRY_CHECK,
   LAN_IP, LAN_CIDR, LAN_IFACE,
   DATA_VOLUME, NET_IFACE, NET_GATEWAY, NET_DNS, TZ,
-  ROUTER_MODE, TUN_STACK, HOST_DNS
+  ROUTER_MODE, TUN_STACK, HOST_DNS, HOST_PROXY
 EOF
 }
 
@@ -178,6 +190,16 @@ while [[ $# -gt 0 ]]; do
     --no-host-dns)
       HOST_DNS=0
       HOST_DNS_SET=1
+      shift
+      ;;
+    --host-proxy)
+      HOST_PROXY=1
+      HOST_PROXY_SET=1
+      shift
+      ;;
+    --no-host-proxy)
+      HOST_PROXY=0
+      HOST_PROXY_SET=1
       shift
       ;;
     --disable-wifi)
@@ -495,6 +517,15 @@ case "$HOST_DNS" in
   *) HOST_DNS=0 ;;
 esac
 
+if [[ "$HOST_PROXY_SET" == 0 ]]; then
+  HOST_PROXY=$(read_env_value HOST_PROXY)
+  HOST_PROXY=${HOST_PROXY:-1}
+fi
+case "$HOST_PROXY" in
+  0|1) ;;
+  *) HOST_PROXY=1 ;;
+esac
+
 CONTROL_TOKEN=${CONTROL_TOKEN:-$(read_env_value CONTROL_TOKEN)}
 # The Clash API secret is opt-in: the dashboard is unauthenticated anyway, and a
 # rotating secret invalidates every saved browser backend on reinstall. The
@@ -517,6 +548,7 @@ DATA_VOLUME=$DATA_VOLUME
 ROUTER_MODE=$ROUTER_MODE
 TUN_STACK=$TUN_STACK
 HOST_DNS=$HOST_DNS
+HOST_PROXY=$HOST_PROXY
 TZ=$TZ
 EOF
 chmod 0600 "$APP_DIR/.env"
@@ -1300,6 +1332,28 @@ if [[ "$IS_WSL" != true ]]; then
 fi
 
 # ---------------------------------------------------------------------------
+# Host shell proxy environment (export only; no routing/apt/Docker changes)
+# ---------------------------------------------------------------------------
+
+HOST_PROXY_BIN=/usr/local/sbin/metacubexd-host-proxy
+HOST_PROXY_APPLIED=0
+if [[ -f "$REPO_DIR/scripts/host-proxy.sh" ]]; then
+  install -m 0755 "$REPO_DIR/scripts/host-proxy.sh" "$HOST_PROXY_BIN"
+fi
+
+if [[ "$IS_WSL" != true && -x "$HOST_PROXY_BIN" ]]; then
+  if [[ "$HOST_PROXY" == 1 ]]; then
+    if APP_DIR="$APP_DIR" "$HOST_PROXY_BIN" on; then
+      HOST_PROXY_APPLIED=1
+    else
+      warn "could not enable host proxy"
+    fi
+  else
+    APP_DIR="$APP_DIR" "$HOST_PROXY_BIN" off || true
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # WSL-only CORS helper. Real router deployments get CORS, TUN and DNS from the
 # agent-managed AIO Router base; there is no merge profile to create.
 # ---------------------------------------------------------------------------
@@ -1337,6 +1391,13 @@ if [[ -n "$CLASH_SECRET" ]]; then
   echo "Clash API secret: $CLASH_SECRET"
 else
   echo "Clash API secret: (none - unauthenticated on the LAN)"
+fi
+if [[ "$IS_WSL" != true ]]; then
+  if [[ "$HOST_PROXY" == 1 && "$HOST_PROXY_APPLIED" == 1 ]]; then
+    echo "Host proxy: enabled (new shells; source /etc/profile.d/metacubexd-proxy.sh)"
+  else
+    echo "Host proxy: disabled"
+  fi
 fi
 echo
 if [[ "$IS_WSL" != true ]]; then

@@ -18,6 +18,7 @@
 - CI 移除 arm64 Pi 打包任务，amd64 构建改为 workflow 内联 buildx。
 - README 更新为纯源码部署与手动回滚说明。
 - README 补充 host DNS 手动切换/恢复命令，以及修改 LAN IP 和持久静态 IP 的方法。
+- 默认写入 host shell 代理环境（`/etc/profile.d/metacubexd-proxy.sh`），新增 `--host-proxy` / `--no-host-proxy` 和 `metacubexd-host-proxy` 命令；仅影响支持代理环境变量的程序，不做透明代理。
 
 ## v1.275.2-mihomo-v1.19.27-r2.2（2026-12-01）
 

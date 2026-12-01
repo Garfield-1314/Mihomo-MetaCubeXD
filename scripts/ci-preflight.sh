@@ -17,6 +17,7 @@ for path in \
   docker/Dockerfile.local \
   docker/patch-offline-fonts.mjs \
   scripts/ci-preflight.sh \
+  scripts/host-proxy.sh \
   metacubexd/pnpm-lock.yaml \
   metacubexd/package.json \
   mihomo/go.mod; do
