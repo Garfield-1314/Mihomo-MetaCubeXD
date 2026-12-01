@@ -231,6 +231,8 @@ sudo bash install-mihomo-bypass-router.sh --help
 | Node 构建 | `--max-old-space-size=1536` |
 | pnpm | 子进程并发 2 |
 
+Docker 有 buildx 且支持 `--resource` 时使用 buildx；没有 buildx 时自动回退到 legacy builder，仍然保持 2 核 / 2 GB 限制，树莓派不需要额外安装 buildx。
+
 Dockerfile 让 UI 构建阶段依赖内核构建阶段，两个重任务不会同时运行，避免 CPU/内存合计翻倍。构建完成后会运行 `mihomo -v` 校验。
 
 脚本会校验：

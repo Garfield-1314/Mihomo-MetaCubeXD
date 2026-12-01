@@ -13,6 +13,7 @@
 - 移除 `--image`、`--archive`、`--no-build`、`--platform`、`--no-cleanup`，只保留源码构建路径。
 - 移除 A/B 升级和 `metacubexd-upgrade-recover.service`；安装时自动清理旧版残留。
 - 构建固定限制为 2 个 CPU、2 GB 内存；Go、Node 和 pnpm 的内部并发同步限制。
+- 修复树莓派 Docker 没有 buildx 时强制 BuildKit 导致构建失败的问题；自动回退 legacy builder，并保留 2 CPU / 2 GB 限制。
 - CI 移除 arm64 Pi 打包任务，amd64 构建改为 workflow 内联 buildx。
 - README 更新为纯源码部署与手动回滚说明。
 

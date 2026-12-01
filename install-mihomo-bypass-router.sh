@@ -544,7 +544,6 @@ METACUBEXD_VERSION=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' \
   "$REPO_DIR/metacubexd/package.json" | head -n1)
 METACUBEXD_VERSION=${METACUBEXD_VERSION:-dev}
 
-export DOCKER_BUILDKIT=1
 BUILD_ARGS=(
   --build-arg "TARGETARCH=$HOST_ARCH"
   --build-arg "MIHOMO_VERSION=$MIHOMO_TAG"
@@ -562,12 +561,22 @@ BUILD_ARGS=(
 )
 [[ "$NO_CACHE" == 1 ]] && BUILD_ARGS+=(--no-cache)
 
-# Cap every build step at 2 CPUs and 2 GiB. The Dockerfile serializes the two
-# heavy stages, so the per-step limit is also the build-wide limit.
+# Prefer buildx's per-step resource limits when both the plugin and the daemon
+# support them. Without buildx, Docker refuses to build if DOCKER_BUILDKIT=1 is
+# set, so force the legacy builder there. The legacy builder also enforces the
+# CPU/memory flags, which keeps the 2-CPU/2-GiB budget on older Raspberry Pi OS
+# installations.
+BUILDX_AVAILABLE=0
+if docker buildx version >/dev/null 2>&1; then
+  BUILDX_AVAILABLE=1
+fi
+
 BUILD_LIMIT_ARGS=()
-if docker buildx version >/dev/null 2>&1 &&
+if [[ "$BUILDX_AVAILABLE" == 1 ]] &&
   docker buildx build --help 2>&1 | grep -q -- '--resource'; then
+  export DOCKER_BUILDKIT=1
   BUILD_CMD=(docker buildx build --load)
+  BUILD_METHOD="buildx --resource"
   BUILD_LIMIT_ARGS=(
     --resource "cpu-quota=$((BUILD_CPUS * 100000))"
     --resource "cpu-period=100000"
@@ -575,21 +584,27 @@ if docker buildx version >/dev/null 2>&1 &&
     --resource "memory-swap=$BUILD_MEMORY"
   )
 else
+  export DOCKER_BUILDKIT=0
   BUILD_CMD=(docker build)
+  BUILD_METHOD="legacy builder"
   BUILD_LIMIT_ARGS=(
     --cpu-quota "$((BUILD_CPUS * 100000))"
     --cpu-period "100000"
     --memory "$BUILD_MEMORY"
     --memory-swap "$BUILD_MEMORY"
   )
-  warn "Docker buildx --resource is unavailable; using legacy flags and internal build caps"
+  if [[ "$BUILDX_AVAILABLE" == 1 ]]; then
+    warn "Docker buildx --resource is unavailable; using legacy builder with resource limits"
+  else
+    warn "Docker buildx is unavailable; using legacy builder with resource limits"
+  fi
 fi
 
 echo "Building $IMAGE_TAG"
 echo "  mihomo:      $MIHOMO_TAG ($HOST_ARCH)"
 echo "  metacubexd:  $METACUBEXD_VERSION"
 echo "  base:        $BASE_REGISTRY"
-echo "  limits:      ${BUILD_CPUS} CPUs, ${BUILD_MEMORY} RAM"
+echo "  limits:      ${BUILD_CPUS} CPUs, ${BUILD_MEMORY} RAM ($BUILD_METHOD)"
 
 "${BUILD_CMD[@]}" "${BUILD_LIMIT_ARGS[@]}" "${BUILD_ARGS[@]}" \
   -f "$REPO_DIR/docker/Dockerfile.local" \
