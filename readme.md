@@ -236,6 +236,37 @@ sudo bash install-mihomo-bypass-router.sh \
 sudo bash install-mihomo-bypass-router.sh --help
 ```
 
+### 修改 LAN IP
+
+`--lan-ip` 是树莓派自己的 LAN 地址，`--lan-cidr` 是所在网段。只修改安装配置：
+
+```bash
+sudo bash install-mihomo-bypass-router.sh \
+  --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24
+```
+
+要写入持久静态 IP（重启后生效）：
+
+```bash
+sudo bash install-mihomo-bypass-router.sh \
+  --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24 \
+  --set-ip --interface eth0 --gateway 192.168.5.1 --dns 192.168.5.1 \
+  --disable-wifi
+sudo reboot
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `--lan-ip` | 树莓派 LAN IP |
+| `--lan-cidr` | LAN 网段，例如 `192.168.5.0/24` |
+| `--interface` | 网卡名，例如 `eth0`；不传则自动检测 |
+| `--gateway` | 主路由网关 |
+| `--dns` | 静态 DNS，通常填主路由 |
+| `--set-ip` | 写入持久静态 IP 配置 |
+| `--disable-wifi` | 同时持久禁用 Wi-Fi |
+
+修改后需要同步更新客户端的网关/DNS，以及下面的 host DNS 目标地址。安装脚本会重新构建镜像，修改 IP 也会触发一次构建。
+
 ## 构建资源限制
 
 安装脚本在目标机上构建镜像时固定限制：
@@ -344,7 +375,9 @@ ip route show table 2022
 
 ### 4. 宿主机 DNS
 
-非 WSL 的路由器模式会额外安装：
+路由器模式默认不修改树莓派自己的 DNS，仍使用主路由（例如 `192.168.5.1`），对应 `HOST_DNS=0`。
+
+使用 `--host-dns` 时才会安装：
 
 ```text
 metacubexd-host-dns.service
@@ -353,18 +386,45 @@ metacubexd-host-dns.timer
 
 容器健康时，timer 会把树莓派**本机**的上游 DNS 指向 `<LAN_IP>:53`，并每分钟重新确认一次；mihomo 不健康时回退到主路由网关，避免宿主机完全无法解析。这样树莓派本机执行 `ping`、`curl`、`apt` 时也会使用 mihomo 的 fake-ip，而不是主路由返回的污染结果。
 
-检查：
+立即手动切换（重启或 DHCP 续约后可能失效）：
 
 ```bash
-systemctl status metacubexd-host-dns.timer
-resolvectl status | sed -n '1,60p'
+sudo resolvectl dns eth0 192.168.5.100
+sudo resolvectl domain eth0 '~.'
+sudo resolvectl flush-caches
+```
+
+验证：
+
+```bash
 resolvectl query www.google.com
 # 应返回 198.18.x.x
 ```
 
+如果树莓派 LAN IP 不是 `192.168.5.100`，替换成实际地址；如果网卡不是 `eth0`，替换成实际网卡名，例如 `end0`。可以用下面的命令确认：
+
+```bash
+ip -4 route show default
+```
+
+恢复为主路由 DNS：
+
+```bash
+sudo resolvectl dns eth0 192.168.5.1
+sudo resolvectl domain eth0 ''
+sudo resolvectl flush-caches
+```
+
+持久化/自愈需要重新运行安装脚本并加 `--host-dns`（会重新构建镜像）：
+
+```bash
+sudo bash install-mihomo-bypass-router.sh --host-dns --cn \
+  --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24
+```
+
 `--no-host-dns` 可以关闭自动管理；设置会写入 `/opt/metacubexd/.env` 的 `HOST_DNS`，升级时保留。
 
-注意：`--set-ip --dns` 仍然决定开机时 netplan/NetworkManager 里的静态 DNS，建议保留主路由作为兜底；host DNS timer 会在 mihomo 健康后覆盖运行时 DNS。若希望静态配置也直接指向 mihomo，可显式传 `--dns <LAN_IP>`。
+注意：`--set-ip --dns` 仍然决定开机时 netplan/NetworkManager 里的静态 DNS，建议保留主路由作为兜底；启用 `--host-dns` 后，host DNS timer 会在 mihomo 健康后覆盖运行时 DNS。若希望静态配置也直接指向 mihomo，可显式传 `--dns <LAN_IP>`。
 
 ### 5. 无人值守
 
@@ -374,7 +434,7 @@ resolvectl query www.google.com
 metacubexd-forward.timer     每分钟补一次 TUN 转发规则
 metacubexd-health.timer      每分钟检查控制面和内核状态
 metacubexd-backup.timer      每天 03:30 备份 .env 和数据卷
-metacubexd-host-dns.timer    每分钟确认宿主机 DNS 指向 mihomo
+metacubexd-host-dns.timer    每分钟确认宿主机 DNS 指向 mihomo（仅 --host-dns）
 ```
 
 Docker 日志限制为 `10 MB × 3`，不会长期写满 SD 卡。镜像升级仍然手动触发，
@@ -387,18 +447,6 @@ systemctl list-timers 'metacubexd-*'
 sudo journalctl -t metacubexd-health -n 50
 sudo ls -lh /opt/metacubexd/backups
 ```
-
-## 安全说明
-
-Dashboard 没有登录页。`CONTROL_TOKEN` 会注入页面，任何能打开 8080 的设备都能控制内核。
-
-因此：
-
-- 只允许可信 LAN 访问 8080/9090/7890
-- 不要直接暴露到公网
-- 远程访问请使用 WireGuard/Tailscale，或带认证的 TLS 反向代理
-- 路由器模式默认 `allow-lan: false`；如果确实要让 LAN 设备使用 7890，请在
-  `AIO Router` 模板中同时配置 `authentication` 和访问控制
 
 ## 更新
 

@@ -17,6 +17,7 @@
 - 新增 `--cn` 一键使用国内 Docker、Alpine、Go 和 npm 镜像；Docker Hub 不可达时快速提示，不再等待构建超时。
 - CI 移除 arm64 Pi 打包任务，amd64 构建改为 workflow 内联 buildx。
 - README 更新为纯源码部署与手动回滚说明。
+- README 补充 host DNS 手动切换/恢复命令，以及修改 LAN IP 和持久静态 IP 的方法。
 
 ## v1.275.2-mihomo-v1.19.27-r2.2（2026-12-01）
 
