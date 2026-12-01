@@ -3,10 +3,11 @@ set -Eeuo pipefail
 
 # Install the MetaCubeXD all-in-one server on Debian/Ubuntu.
 #
-# By default the image is built from the local sources in this repository:
+# The image is always built from the local sources in this repository on the
+# machine that runs the installer:
 #   - mihomo/       the Go kernel source (pinned submodule)
 #   - metacubexd/   the dashboard/server monorepo
-# It does not pull the GHCR all-in-one image unless --image is used.
+# No prebuilt image, release archive or external registry image is used.
 #
 # Run from the repository root:
 #   sudo bash install-mihomo-bypass-router.sh
@@ -15,11 +16,9 @@ set -Eeuo pipefail
 # but deliberately does not attach TUN or change host routing.
 
 REPO_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-SCRIPT_PATH=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
 APP_DIR=${APP_DIR:-/opt/metacubexd}
 IMAGE_TAG=${IMAGE_TAG:-metacubexd-server:local}
 MIHOMO_TAG=${MIHOMO_TAG:-v1.19.27}
-TARGET_PLATFORM=${TARGET_PLATFORM:-}
 LAN_IP=${LAN_IP:-}
 LAN_CIDR=${LAN_CIDR:-}
 LAN_IFACE=${LAN_IFACE:-}
@@ -30,6 +29,11 @@ NET_DNS=${NET_DNS:-}
 TZ=${TZ:-}
 NODE_VERSION=${NODE_VERSION:-22}
 GO_VERSION=${GO_VERSION:-1.26}
+BASE_REGISTRY=${BASE_REGISTRY:-docker.io}
+APK_MIRROR=${APK_MIRROR:-}
+GOPROXY=${GOPROXY:-https://proxy.golang.org,direct}
+NPM_REGISTRY=${NPM_REGISTRY:-https://registry.npmjs.org/}
+NUXT_FONTS_DISABLE_REMOTE=${NUXT_FONTS_DISABLE_REMOTE:-true}
 # Router mode turns the AIO image into a self-managed bypass router: one
 # managed base profile, one mihomo proxy-provider per imported subscription,
 # TUN + DNS + forwarding configured automatically. WSL is test-only.
@@ -45,19 +49,18 @@ else
   HOST_DNS=0
   HOST_DNS_SET=0
 fi
-CLEANUP=${CLEANUP:-1}
-HOST_DNS_OK=1
 
-BUILD_LOCAL=1
-NO_BUILD=0
+# Keep the build away from the router's remaining capacity. These are fixed
+# deliberately: 2 CPUs and 2 GiB are enough for this image and leave headroom
+# for the running system on a Raspberry Pi.
+BUILD_CPUS=2
+BUILD_MEMORY=2g
+
 NO_CACHE=0
-TAG_SET=0
 SET_IP=0
 DISABLE_WIFI=0
 REBOOT_AFTER=0
 PREVIOUS_IMAGE=""
-IMAGE_REF=""
-ARCHIVE_FILE=""
 
 die() {
   echo "error: $*" >&2
@@ -73,18 +76,14 @@ usage() {
 Usage: sudo bash $0 [options]
 
 By default this builds the all-in-one image from the local
-metacubexd/ and mihomo/ sources, then starts it.
+metacubexd/ and mihomo/ sources on this machine, then starts it.
+The build is limited to 2 CPUs and 2 GiB RAM.
 
 Options:
-  --image REF           Use an existing image instead of building locally
-                        (for example ghcr.io/metacubex/metacubexd-server:latest)
   --tag TAG             Local image tag (default: $IMAGE_TAG)
-  --archive FILE        Load a docker-save archive (.tar/.tar.gz) and use it
   --mihomo-tag TAG      mihomo version to build (default: $MIHOMO_TAG)
-  --platform PLATFORM   Build for a platform, e.g. linux/amd64 or linux/arm64
   --node-version VER    Node base image version (default: $NODE_VERSION)
   --go-version VER      Go base image version (default: $GO_VERSION)
-  --no-build            Require an existing image; do not build
   --rebuild             Rebuild without Docker layer cache
   --lan-ip IP           Override the LAN IP used in URLs and CORS
   --lan-cidr CIDR       Override the LAN CIDR excluded from TUN
@@ -94,44 +93,29 @@ Options:
   --dns IP              DNS server for --set-ip (default: gateway)
   --host-dns            Point the host resolver at mihomo (opt-in; off by default)
   --no-host-dns         Leave the host resolver untouched
-  --no-cleanup          Keep the image archive and installer after a successful install
   --disable-wifi        Disable Wi-Fi persistently when --set-ip is used
   --reboot              Reboot after writing the static-IP config
   --help                Show this help
 
 Environment:
-  APP_DIR, IMAGE_TAG, MIHOMO_TAG, TARGET_PLATFORM, LAN_IP, LAN_CIDR, LAN_IFACE,
-  DATA_VOLUME, NET_IFACE, NET_GATEWAY, NET_DNS, TZ, NODE_VERSION, GO_VERSION,
-  ROUTER_MODE, TUN_STACK, HOST_DNS, CLEANUP
+  APP_DIR, IMAGE_TAG, MIHOMO_TAG, NODE_VERSION, GO_VERSION,
+  BASE_REGISTRY, APK_MIRROR, GOPROXY, NPM_REGISTRY,
+  NUXT_FONTS_DISABLE_REMOTE, LAN_IP, LAN_CIDR, LAN_IFACE,
+  DATA_VOLUME, NET_IFACE, NET_GATEWAY, NET_DNS, TZ,
+  ROUTER_MODE, TUN_STACK, HOST_DNS
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --image)
-      [[ $# -ge 2 ]] || die "--image requires a value"
-      IMAGE_REF=$2
-      shift 2
-      ;;
     --tag)
       [[ $# -ge 2 ]] || die "--tag requires a value"
       IMAGE_TAG=$2
-      TAG_SET=1
-      shift 2
-      ;;
-    --archive)
-      [[ $# -ge 2 ]] || die "--archive requires a value"
-      ARCHIVE_FILE=$2
       shift 2
       ;;
     --mihomo-tag)
       [[ $# -ge 2 ]] || die "--mihomo-tag requires a value"
       MIHOMO_TAG=$2
-      shift 2
-      ;;
-    --platform)
-      [[ $# -ge 2 ]] || die "--platform requires a value"
-      TARGET_PLATFORM=$2
       shift 2
       ;;
     --node-version)
@@ -143,10 +127,6 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--go-version requires a value"
       GO_VERSION=$2
       shift 2
-      ;;
-    --no-build)
-      NO_BUILD=1
-      shift
       ;;
     --rebuild)
       NO_CACHE=1
@@ -191,10 +171,6 @@ while [[ $# -gt 0 ]]; do
       HOST_DNS_SET=1
       shift
       ;;
-    --no-cleanup)
-      CLEANUP=0
-      shift
-      ;;
     --disable-wifi)
       DISABLE_WIFI=1
       shift
@@ -217,31 +193,9 @@ case "$HOST_DNS" in
   0|1) ;;
   *) HOST_DNS=0 ;;
 esac
-case "$CLEANUP" in
-  0|1) ;;
-  *) CLEANUP=1 ;;
-esac
-
-# Resolve the archive path before the script changes directory to APP_DIR.
-if [[ -n "$ARCHIVE_FILE" && -f "$ARCHIVE_FILE" ]]; then
-  ARCHIVE_FILE=$(cd "$(dirname "$ARCHIVE_FILE")" && pwd)/$(basename "$ARCHIVE_FILE")
-fi
 
 if [[ ${EUID} -ne 0 ]]; then
   die "run as root: sudo bash $0"
-fi
-
-if [[ -n "$IMAGE_REF" && -n "$ARCHIVE_FILE" ]]; then
-  die "use either --image or --archive, not both"
-fi
-
-if [[ -n "$IMAGE_REF" ]]; then
-  BUILD_LOCAL=0
-  IMAGE_TAG=$IMAGE_REF
-fi
-
-if [[ -n "$ARCHIVE_FILE" ]]; then
-  BUILD_LOCAL=0
 fi
 
 # shellcheck source=/dev/null
@@ -252,7 +206,8 @@ if [[ " ${ID:-} ${ID_LIKE:-} " != *debian* && " ${ID:-} ${ID_LIKE:-} " != *ubunt
 fi
 
 case "$(uname -m)" in
-  aarch64|arm64|x86_64|amd64) ;;
+  aarch64|arm64) HOST_ARCH=arm64 ;;
+  x86_64|amd64) HOST_ARCH=amd64 ;;
   *) die "unsupported architecture: $(uname -m) (expected 64-bit ARM or x86_64)" ;;
 esac
 
@@ -263,7 +218,6 @@ fi
 
 if [[ "$IS_WSL" == true ]]; then
   HOST_DNS=0
-  CLEANUP=0
 fi
 
 if [[ "$SET_IP" == 1 && "$IS_WSL" == true ]]; then
@@ -345,34 +299,20 @@ if [[ -z "$DATA_VOLUME" ]]; then
 fi
 echo "Data volume: $DATA_VOLUME"
 
-# Verify the bundle's internal checksums before touching the current image or
-# the deployed configuration. The release bundle contains SHA256SUMS for the
-# installer, image archive and README; a mismatch must abort before docker load.
-if [[ -n "$ARCHIVE_FILE" ]]; then
-  [[ -f "$ARCHIVE_FILE" ]] || die "archive not found: $ARCHIVE_FILE"
-
-  ARCHIVE_DIR=$(cd "$(dirname "$ARCHIVE_FILE")" && pwd)
-  ARCHIVE_NAME=$(basename "$ARCHIVE_FILE")
-  if [[ -f "$ARCHIVE_DIR/SHA256SUMS" ]] &&
-    awk -v f="$ARCHIVE_NAME" '$2 == f { found=1 } END { exit(found ? 0 : 1) }' \
-      "$ARCHIVE_DIR/SHA256SUMS"; then
-    command -v sha256sum >/dev/null 2>&1 ||
-      die "sha256sum is required to verify $ARCHIVE_DIR/SHA256SUMS"
-    echo "Verifying bundle checksums..."
-    (cd "$ARCHIVE_DIR" && sha256sum -c SHA256SUMS) ||
-      die "bundle checksum verification failed; re-download the bundle"
-  else
-    echo "SHA256SUMS not found for $ARCHIVE_NAME; skipping bundle verification."
-  fi
-fi
-
-# Keep the currently deployed image available for rollback. This is especially
-# important for archive upgrades: the new archive is loaded under the same tag.
-if [[ -n "$ARCHIVE_FILE" || "$BUILD_LOCAL" == 1 ]] &&
-  docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+# Keep the currently deployed image available for manual rollback. On a host
+# migrated from the old A/B layout the running container may use a slot tag, so
+# fall back to the container's image ID when $IMAGE_TAG is not present.
+if docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
   PREVIOUS_IMAGE="${IMAGE_TAG}.previous"
   docker tag "$IMAGE_TAG" "$PREVIOUS_IMAGE"
   echo "Previous image saved as: $PREVIOUS_IMAGE"
+elif docker container inspect metacubexd >/dev/null 2>&1; then
+  RUNNING_IMAGE_ID=$(docker inspect -f '{{.Image}}' metacubexd 2>/dev/null || true)
+  if [[ -n "$RUNNING_IMAGE_ID" ]]; then
+    PREVIOUS_IMAGE="${IMAGE_TAG}.previous"
+    docker tag "$RUNNING_IMAGE_ID" "$PREVIOUS_IMAGE"
+    echo "Previous image saved as: $PREVIOUS_IMAGE"
+  fi
 fi
 
 if [[ "$IS_WSL" != true ]]; then
@@ -390,41 +330,6 @@ fi
 if command -v systemctl >/dev/null 2>&1 &&
   systemctl list-unit-files mihomo.service --no-legend 2>/dev/null | grep -q '^mihomo.service'; then
   systemctl disable --now mihomo.service || true
-fi
-
-# ---------------------------------------------------------------------------
-# Optional image archive (pre-built on WSL/PC for Raspberry Pi)
-# ---------------------------------------------------------------------------
-
-if [[ -n "$ARCHIVE_FILE" ]]; then
-  [[ -f "$ARCHIVE_FILE" ]] || die "archive not found: $ARCHIVE_FILE"
-
-  echo "Loading image archive: $ARCHIVE_FILE"
-  if [[ "$ARCHIVE_FILE" == *.gz || "$ARCHIVE_FILE" == *.tgz ]]; then
-    LOAD_OUTPUT=$(gunzip -c "$ARCHIVE_FILE" | docker load 2>&1)
-  else
-    LOAD_OUTPUT=$(docker load -i "$ARCHIVE_FILE" 2>&1)
-  fi
-  printf '%s\n' "$LOAD_OUTPUT"
-
-  LOADED_REF=$(printf '%s\n' "$LOAD_OUTPUT" | sed -n 's/^Loaded image: //p' | tail -n1)
-  LOADED_ID=$(printf '%s\n' "$LOAD_OUTPUT" | sed -n 's/^Loaded image ID: //p' | tail -n1)
-  if [[ -z "$LOADED_REF" && -n "$LOADED_ID" ]]; then
-    LOADED_REF=$LOADED_ID
-  fi
-  [[ -n "$LOADED_REF" ]] ||
-    die "could not determine the image tag in $ARCHIVE_FILE; pass --tag"
-
-  if [[ "$LOADED_REF" == sha256:* ]]; then
-    [[ "$TAG_SET" == 1 ]] ||
-      die "the archive has no image tag; pass --tag metacubexd-server:pi"
-    docker tag "$LOADED_REF" "$IMAGE_TAG"
-  elif [[ "$TAG_SET" == 1 ]]; then
-    docker tag "$LOADED_REF" "$IMAGE_TAG"
-  else
-    IMAGE_TAG=$LOADED_REF
-  fi
-  echo "Using image: $IMAGE_TAG"
 fi
 
 # ---------------------------------------------------------------------------
@@ -549,6 +454,16 @@ DEFAULT_BACKEND_URL="http://${LAN_IP}:9090"
 # ---------------------------------------------------------------------------
 
 install -d -m 0750 "$APP_DIR"
+
+# Remove the retired A/B upgrade helper and recovery unit from older installs.
+rm -f "$APP_DIR/aio-ab-upgrade.sh"
+if [[ -f /etc/systemd/system/metacubexd-upgrade-recover.service ]]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now metacubexd-upgrade-recover.service >/dev/null 2>&1 || true
+  fi
+  rm -f /etc/systemd/system/metacubexd-upgrade-recover.service
+fi
+
 if [[ -f "$APP_DIR/.env" ]]; then
   cp -a "$APP_DIR/.env" "$APP_DIR/.env.bak.$(date +%Y%m%d-%H%M%S)"
 fi
@@ -581,20 +496,11 @@ TZ=${TZ:-$(read_env_value TZ)}
 TZ=${TZ:-Asia/Shanghai}
 CONTROL_TOKEN=${CONTROL_TOKEN:-$(openssl rand -hex 32)}
 
-# A/B upgrade slots. Keep an existing active slot across installer re-runs;
-# upgrades themselves go through aio-ab-upgrade.sh, not this installer.
-AIO_SLOT_PREFIX=${AIO_SLOT_PREFIX:-$(read_env_value AIO_SLOT_PREFIX)}
-AIO_IMAGE=${AIO_IMAGE:-$(read_env_value AIO_IMAGE)}
-AIO_SLOT_PREFIX=${AIO_SLOT_PREFIX:-$IMAGE_TAG}
-AIO_IMAGE=${AIO_IMAGE:-$IMAGE_TAG}
-
 cat > "$APP_DIR/.env" <<EOF
 CONTROL_TOKEN=$CONTROL_TOKEN
 CLASH_SECRET=$CLASH_SECRET
 DEFAULT_BACKEND_URL=$DEFAULT_BACKEND_URL
 IMAGE_TAG=$IMAGE_TAG
-AIO_SLOT_PREFIX=$AIO_SLOT_PREFIX
-AIO_IMAGE=$AIO_IMAGE
 LAN_IP=$LAN_IP
 LAN_CIDR=$LAN_CIDR
 LAN_IFACE=$LAN_IFACE
@@ -606,65 +512,93 @@ TZ=$TZ
 EOF
 chmod 0600 "$APP_DIR/.env"
 
-# Host-side A/B upgrade helper. The Pi bundle ships it next to the installer;
-# a source checkout keeps it under scripts/. It is required for zero-build
-# upgrades and for the boot-time rollback service below.
-AB_SCRIPT_SRC="$REPO_DIR/scripts/aio-ab-upgrade.sh"
-if [[ ! -f "$AB_SCRIPT_SRC" && -f "$REPO_DIR/aio-ab-upgrade.sh" ]]; then
-  AB_SCRIPT_SRC="$REPO_DIR/aio-ab-upgrade.sh"
-fi
-if [[ -f "$AB_SCRIPT_SRC" ]]; then
-  install -m 0755 "$AB_SCRIPT_SRC" "$APP_DIR/aio-ab-upgrade.sh"
-  echo "A/B upgrade helper: $APP_DIR/aio-ab-upgrade.sh"
-else
-  warn "aio-ab-upgrade.sh not found; A/B upgrades are unavailable"
-fi
-
 # ---------------------------------------------------------------------------
-# Build or select the image
+# Build the image from the local sources
 # ---------------------------------------------------------------------------
 
-if [[ "$BUILD_LOCAL" == 1 ]]; then
-  if [[ "$NO_BUILD" == 1 ]]; then
-    # Image-only deployment (for example, cross-built on WSL and loaded on a
-    # Raspberry Pi). No local source tree is required in this mode.
-    docker image inspect "$IMAGE_TAG" >/dev/null 2>&1 ||
-      die "image $IMAGE_TAG does not exist; remove --no-build or build it first"
-  else
-    [[ -f "$REPO_DIR/scripts/build-local-image.sh" ]] ||
-      die "missing $REPO_DIR/scripts/build-local-image.sh"
-    [[ -f "$REPO_DIR/mihomo/go.mod" ]] ||
-      die "missing $REPO_DIR/mihomo/go.mod"
-    grep -q '^module github.com/metacubex/mihomo$' "$REPO_DIR/mihomo/go.mod" ||
-      die "./mihomo is not the Go kernel source. Run: git -C mihomo checkout $MIHOMO_TAG"
+[[ -f "$REPO_DIR/metacubexd/pnpm-lock.yaml" ]] ||
+  die "missing $REPO_DIR/metacubexd/pnpm-lock.yaml"
+[[ -f "$REPO_DIR/mihomo/go.mod" ]] ||
+  die "missing $REPO_DIR/mihomo/go.mod"
+grep -q '^module github.com/metacubex/mihomo$' "$REPO_DIR/mihomo/go.mod" ||
+  die "./mihomo is not the Go kernel source. Run: git -C mihomo checkout $MIHOMO_TAG"
+[[ -f "$REPO_DIR/docker/Dockerfile.local" ]] ||
+  die "missing $REPO_DIR/docker/Dockerfile.local"
 
-    if command -v git >/dev/null 2>&1 &&
-      { [[ -d "$REPO_DIR/mihomo/.git" ]] || [[ -f "$REPO_DIR/mihomo/.git" ]]; }; then
-      CURRENT_TAG=$(git -C "$REPO_DIR/mihomo" describe --tags --exact-match 2>/dev/null ||
-        git -C "$REPO_DIR/mihomo" describe --tags --always 2>/dev/null || true)
-      if [[ -n "$CURRENT_TAG" ]]; then
-        if [[ "$CURRENT_TAG" != "$MIHOMO_TAG" ]]; then
-          warn "mihomo checkout is $CURRENT_TAG (requested $MIHOMO_TAG); building the current checkout"
-          MIHOMO_TAG=$CURRENT_TAG
-        fi
-      fi
-      if [[ -n "$(git -C "$REPO_DIR/mihomo" status --porcelain 2>/dev/null)" ]]; then
-        warn "mihomo worktree is dirty; the build will use the current files"
-      fi
+if command -v git >/dev/null 2>&1 &&
+  { [[ -d "$REPO_DIR/mihomo/.git" ]] || [[ -f "$REPO_DIR/mihomo/.git" ]]; }; then
+  CURRENT_TAG=$(git -C "$REPO_DIR/mihomo" describe --tags --exact-match 2>/dev/null ||
+    git -C "$REPO_DIR/mihomo" describe --tags --always 2>/dev/null || true)
+  if [[ -n "$CURRENT_TAG" ]]; then
+    if [[ "$CURRENT_TAG" != "$MIHOMO_TAG" ]]; then
+      warn "mihomo checkout is $CURRENT_TAG (requested $MIHOMO_TAG); building the current checkout"
+      MIHOMO_TAG=$CURRENT_TAG
     fi
-
-    BUILD_ARGS=(--tag "$IMAGE_TAG" --mihomo-tag "$MIHOMO_TAG"
-      --node-version "$NODE_VERSION" --go-version "$GO_VERSION")
-    [[ -n "$TARGET_PLATFORM" ]] && BUILD_ARGS+=(--platform "$TARGET_PLATFORM")
-    [[ "$NO_CACHE" == 1 ]] && BUILD_ARGS+=(--no-cache)
-    bash "$REPO_DIR/scripts/build-local-image.sh" "${BUILD_ARGS[@]}"
   fi
-else
-  if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
-    echo "Pulling $IMAGE_TAG..."
-    docker pull "$IMAGE_TAG"
+  if [[ -n "$(git -C "$REPO_DIR/mihomo" status --porcelain 2>/dev/null)" ]]; then
+    warn "mihomo worktree is dirty; the build will use the current files"
   fi
 fi
+
+METACUBEXD_VERSION=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' \
+  "$REPO_DIR/metacubexd/package.json" | head -n1)
+METACUBEXD_VERSION=${METACUBEXD_VERSION:-dev}
+
+export DOCKER_BUILDKIT=1
+BUILD_ARGS=(
+  --build-arg "TARGETARCH=$HOST_ARCH"
+  --build-arg "MIHOMO_VERSION=$MIHOMO_TAG"
+  --build-arg "NODE_VERSION=$NODE_VERSION"
+  --build-arg "GO_VERSION=$GO_VERSION"
+  --build-arg "BASE_REGISTRY=$BASE_REGISTRY"
+  --build-arg "APK_MIRROR=$APK_MIRROR"
+  --build-arg "GOPROXY=$GOPROXY"
+  --build-arg "NPM_REGISTRY=$NPM_REGISTRY"
+  --build-arg "NUXT_FONTS_DISABLE_REMOTE=$NUXT_FONTS_DISABLE_REMOTE"
+  --build-arg "METACUBEXD_VERSION=$METACUBEXD_VERSION"
+  --build-arg "GOMAXPROCS=$BUILD_CPUS"
+  --build-arg "NODE_MAX_OLD_SPACE_MB=1536"
+  --build-arg "PNPM_CHILD_CONCURRENCY=$BUILD_CPUS"
+)
+[[ "$NO_CACHE" == 1 ]] && BUILD_ARGS+=(--no-cache)
+
+# Cap every build step at 2 CPUs and 2 GiB. The Dockerfile serializes the two
+# heavy stages, so the per-step limit is also the build-wide limit.
+BUILD_LIMIT_ARGS=()
+if docker buildx version >/dev/null 2>&1 &&
+  docker buildx build --help 2>&1 | grep -q -- '--resource'; then
+  BUILD_CMD=(docker buildx build --load)
+  BUILD_LIMIT_ARGS=(
+    --resource "cpu-quota=$((BUILD_CPUS * 100000))"
+    --resource "cpu-period=100000"
+    --resource "memory=$BUILD_MEMORY"
+    --resource "memory-swap=$BUILD_MEMORY"
+  )
+else
+  BUILD_CMD=(docker build)
+  BUILD_LIMIT_ARGS=(
+    --cpu-quota "$((BUILD_CPUS * 100000))"
+    --cpu-period "100000"
+    --memory "$BUILD_MEMORY"
+    --memory-swap "$BUILD_MEMORY"
+  )
+  warn "Docker buildx --resource is unavailable; using legacy flags and internal build caps"
+fi
+
+echo "Building $IMAGE_TAG"
+echo "  mihomo:      $MIHOMO_TAG ($HOST_ARCH)"
+echo "  metacubexd:  $METACUBEXD_VERSION"
+echo "  base:        $BASE_REGISTRY"
+echo "  limits:      ${BUILD_CPUS} CPUs, ${BUILD_MEMORY} RAM"
+
+"${BUILD_CMD[@]}" "${BUILD_LIMIT_ARGS[@]}" "${BUILD_ARGS[@]}" \
+  -f "$REPO_DIR/docker/Dockerfile.local" \
+  -t "$IMAGE_TAG" \
+  "$REPO_DIR"
+
+echo
+echo "Verifying bundled kernel:"
+docker run --rm --entrypoint /usr/local/bin/mihomo "$IMAGE_TAG" -v
 
 # ---------------------------------------------------------------------------
 # Compose file
@@ -674,7 +608,7 @@ if [[ "$IS_WSL" == true ]]; then
   cat > "$APP_DIR/compose.yaml" <<'EOF'
 services:
   metacubexd:
-    image: ${AIO_IMAGE}
+    image: ${IMAGE_TAG}
     container_name: metacubexd
     restart: unless-stopped
     ports:
@@ -709,7 +643,7 @@ else
   cat > "$APP_DIR/compose.yaml" <<'EOF'
 services:
   metacubexd:
-    image: ${AIO_IMAGE}
+    image: ${IMAGE_TAG}
     container_name: metacubexd
     restart: unless-stopped
     network_mode: host
@@ -1031,9 +965,6 @@ install_router_units() {
   iface=${LAN_IFACE:-${NET_IFACE:-$(ip -4 route show default 2>/dev/null | awk '{ print $5; exit }')}}
   if [[ -z "$iface" ]]; then
     warn "could not determine the LAN interface; skipping forwarding service"
-    if [[ "$HOST_DNS" == 1 ]]; then
-      HOST_DNS_OK=0
-    fi
     return 0
   fi
 
@@ -1105,26 +1036,6 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
-
-  if [[ -x "$APP_DIR/aio-ab-upgrade.sh" ]]; then
-    cat > /etc/systemd/system/metacubexd-upgrade-recover.service <<EOF
-[Unit]
-Description=Roll back an interrupted MetaCubeXD A/B upgrade
-After=docker.service network-online.target
-Wants=network-online.target
-Requires=docker.service
-
-[Service]
-Type=oneshot
-TimeoutStartSec=900
-ExecStart=$APP_DIR/aio-ab-upgrade.sh --recover
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  fi
 
   cat > /usr/local/sbin/metacubexd-health.sh <<'EOF'
 #!/bin/sh
@@ -1335,10 +1246,6 @@ EOF
   # elapse until the next boot.
   systemctl start metacubexd-health.service || warn "could not run the health check"
   systemctl enable --now metacubexd-backup.timer || warn "could not enable backup timer"
-  if [[ -f /etc/systemd/system/metacubexd-upgrade-recover.service ]]; then
-    systemctl enable metacubexd-upgrade-recover.service ||
-      warn "could not enable the A/B upgrade recovery service"
-  fi
 
   if [[ "$HOST_DNS" == 1 && "$ROUTER_MODE" == 1 ]]; then
     systemctl enable --now metacubexd-host-dns.timer || warn "could not enable host DNS timer"
@@ -1347,12 +1254,10 @@ EOF
       if resolvectl query www.google.com 2>/dev/null | grep -q '198\.18\.'; then
         echo "Host DNS: mihomo (verified)"
       else
-        warn "host DNS did not return a fake-ip; keeping the installer package for troubleshooting"
-        HOST_DNS_OK=0
+        warn "host DNS did not return a fake-ip; check resolvectl after install"
       fi
     else
       warn "resolvectl not found; host DNS management is unavailable"
-      HOST_DNS_OK=0
     fi
   fi
 
@@ -1362,68 +1267,6 @@ EOF
 if [[ "$IS_WSL" != true ]]; then
   install_router_units
 fi
-
-# ---------------------------------------------------------------------------
-# Installer package cleanup
-#
-# Bundle mode keeps the archive, checksum and installer next to each other.
-# After a successful install (health + host DNS verified), remove the bundle
-# directory and the outer archive. The cleanup runs from a detached process so
-# it never deletes the installer while bash is still reading it. The source
-# checkout is protected by the bundle marker and .git checks below.
-# ---------------------------------------------------------------------------
-
-schedule_cleanup() {
-  local script_dir bundle_dir="" parent="" outer_tgz="" outer_sha=""
-  local -a targets=()
-  local cleanup_cmd t
-
-  script_dir=$(cd "$(dirname "$SCRIPT_PATH")" 2>/dev/null && pwd) || return 0
-
-  if [[ -f "$script_dir/SHA256SUMS" &&
-    -f "$script_dir/README-pi.md" &&
-    -f "$script_dir/metacubexd-server-pi.tar.gz" ]] &&
-    [[ "$(basename "$script_dir")" == metacubexd-pi-* ]] &&
-    [[ ! -d "$script_dir/.git" ]] &&
-    [[ "$script_dir" != "$HOME" && "$script_dir" != "/" && "$script_dir" != "/opt" ]]; then
-    bundle_dir=$script_dir
-    parent=$(dirname "$bundle_dir")
-    outer_tgz="$parent/$(basename "$bundle_dir").tar.gz"
-    # Legacy release asset: remove it when upgrading from an older bundle.
-    outer_sha="${outer_tgz}.sha256"
-  fi
-
-  if [[ -n "$bundle_dir" ]]; then
-    targets+=("$bundle_dir")
-    [[ -f "$outer_tgz" ]] && targets+=("$outer_tgz")
-    [[ -f "$outer_sha" ]] && targets+=("$outer_sha")
-  elif [[ -n "$ARCHIVE_FILE" && -f "$ARCHIVE_FILE" ]]; then
-    targets+=("$ARCHIVE_FILE")
-  fi
-
-  [[ ${#targets[@]} -gt 0 ]] || return 0
-
-  cleanup_cmd="sleep 5; rm -rf --"
-  for t in "${targets[@]}"; do
-    cleanup_cmd+=" $(printf '%q' "$t")"
-  done
-  if [[ -n "$parent" && "$parent" != "$HOME" && "$parent" != "/" ]]; then
-    cleanup_cmd+="; rmdir --ignore-fail-on-non-empty -- $(printf '%q' "$parent") 2>/dev/null || true"
-  fi
-
-  echo "Cleanup scheduled:"
-  for t in "${targets[@]}"; do
-    echo "  $t"
-  done
-
-  if command -v systemd-run >/dev/null 2>&1 &&
-    systemd-run --quiet --collect --on-active=5s \
-      --unit="metacubexd-cleanup-$$" /bin/sh -c "$cleanup_cmd"; then
-    :
-  else
-    nohup /bin/sh -c "$cleanup_cmd" >/dev/null 2>&1 &
-  fi
-}
 
 # ---------------------------------------------------------------------------
 # WSL-only CORS helper. Real router deployments get CORS, TUN and DNS from the
@@ -1489,16 +1332,6 @@ if [[ "$COMPOSE_MODE" == 1 ]]; then
   echo "Container logs: cd $APP_DIR && docker compose logs -f"
 else
   echo "Container logs: docker logs -f metacubexd"
-fi
-
-if [[ "$CLEANUP" == 1 && "$IS_WSL" != true ]]; then
-  if [[ "$HOST_DNS_OK" != 1 ]]; then
-    warn "cleanup skipped because host DNS verification failed; remove the bundle manually after fixing it"
-  elif [[ "$REBOOT_AFTER" == 1 ]]; then
-    warn "cleanup skipped because --reboot was requested; remove the bundle manually after the reboot"
-  else
-    schedule_cleanup
-  fi
 fi
 
 if [[ "$SET_IP" == 1 ]]; then

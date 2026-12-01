@@ -3,7 +3,9 @@
 [![ci](https://github.com/Garfield-1314/Mihomo-MetaCubeXD/actions/workflows/ci.yml/badge.svg)](https://github.com/Garfield-1314/Mihomo-MetaCubeXD/actions/workflows/ci.yml)
 
 在 Debian/Ubuntu 上部署 MetaCubeXD 一体化服务（Dashboard + Control Agent + mihomo 内核），
-默认使用本仓库中的本地源码构建镜像，而不是拉取 GHCR 上的 `latest` 镜像。
+安装脚本始终在部署目标机上从本仓库源码构建镜像，不使用任何预构建镜像。
+
+> 本项目不发布预构建镜像；GitHub Releases 只提供更新说明。
 
 变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -26,9 +28,9 @@ AIO 会自动创建受管路由器配置、开启 TUN、写入 DNS/规则/分组
 ├── mihomo/                         # mihomo Go 内核源码（子模块，固定到 v1.19.27）
 ├── metacubexd/                     # MetaCubeXD monorepo（UI / Agent / Server / Desktop）
 ├── docker/router-mode.patch        # 旁路由/多订阅补丁，构建时自动应用到 metacubexd
-├── docker/Dockerfile.local         # 本地源码构建的一体化镜像
-├── scripts/build-local-image.sh    # 构建脚本
-├── scripts/package-pi-image.sh     # 树莓派 arm64 交付包
+├── docker/Dockerfile.local         # 部署时从本地源码构建的一体化镜像
+├── scripts/apply-aio-patches.sh    # 本地开发时应用子模块补丁
+├── scripts/smoke-test-image.sh     # 镜像 smoke test
 └── install-mihomo-bypass-router.sh # 一键安装脚本
 ```
 
@@ -61,66 +63,14 @@ metacubexd v1.275.2 ─pnpm──┘
 - x86_64 或 arm64
 - **树莓派必须是 64 位系统**（`uname -m` 输出 `aarch64`）；32 位 Raspberry Pi OS 不支持
 - 首次构建需要联网：拉取 Node/Go 基础镜像、pnpm 依赖和 Go modules
-- 建议至少 3 GB 可用磁盘、2 GB 内存；在树莓派上编译建议 4 GB 内存以上
+- 建议至少 3 GB 可用磁盘、2 GB 内存；树莓派建议 4 GB 内存以上
+- 构建固定限制为 2 个 CPU、2 GB 内存，不会占满整台树莓派
 
-如果目标路由器性能较弱，建议先在 WSL 或另一台机器构建，再导出镜像：
-
-```bash
-# 在 WSL/PC 上交叉构建 arm64
-docker run --privileged --rm tonistiigi/binfmt --install arm64
-bash scripts/build-local-image.sh \
-  --platform linux/arm64 \
-  --tag metacubexd-server:pi \
-  --save metacubexd-server-pi.tar.gz
-
-# 复制到树莓派后：
-gunzip -c metacubexd-server-pi.tar.gz | docker load
-sudo bash install-mihomo-bypass-router.sh \
-  --no-build --tag metacubexd-server:pi \
-  --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24
-```
-
-也可以直接用交付包脚本，把镜像、安装脚本、README 和校验和一起打出来：
-
-```bash
-bash scripts/package-pi-image.sh
-# 产物在 dist/metacubexd-pi-<metacubexd>-<mihomo>/
-```
-
-树莓派上可以直接用 `--archive`，脚本会自动 `docker load`：
-
-```bash
-sudo bash install-mihomo-bypass-router.sh \
-  --archive metacubexd-server-pi.tar.gz \
-  --tag metacubexd-server:pi \
-  --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24
-```
-
-`--no-build` / `--archive` 模式只要求目标机已有对应镜像，不需要本地源码树。
+所有部署都在目标机上现场构建，不支持在 PC/WSL 上单独构建后导入镜像。
 
 ### 国内网络
 
-Docker Hub 不可达时，可以用镜像站和国内代理构建：
-
-```bash
-BASE_REGISTRY=docker.m.daocloud.io \
-GOPROXY=https://goproxy.cn,direct \
-NPM_REGISTRY=https://registry.npmmirror.com \
-BINFMT_IMAGE=docker.m.daocloud.io/tonistiigi/binfmt:latest \
-bash scripts/package-pi-image.sh
-```
-
-参数说明：
-
-| 变量 | 作用 |
-| --- | --- |
-| `BASE_REGISTRY` | `golang` / `node` 基础镜像的 registry |
-| `GOPROXY` | Go module 代理 |
-| `NPM_REGISTRY` | pnpm / npm 包源 |
-| `BINFMT_IMAGE` | arm64 交叉构建的 binfmt 镜像 |
-| `NUXT_FONTS_DISABLE_REMOTE` | 默认 `true`，跳过 Google Fonts 元数据请求；网络可用时可设为 `false` |
-
-`build-local-image.sh` 也支持这些环境变量。在树莓派上直接构建时：
+Docker Hub 不可达时，可以用镜像站和国内代理构建。所有变量都直接传给安装脚本：
 
 ```bash
 sudo env \
@@ -129,6 +79,17 @@ sudo env \
   NPM_REGISTRY=https://registry.npmmirror.com \
   bash install-mihomo-bypass-router.sh
 ```
+
+参数说明：
+
+| 变量 | 作用 |
+| --- | --- |
+| `BASE_REGISTRY` | `golang` / `node` 基础镜像的 registry |
+| `APK_MIRROR` | Alpine 包镜像，例如 `https://mirrors.aliyun.com` |
+| `GOPROXY` | Go module 代理 |
+| `NPM_REGISTRY` | pnpm / npm 包源 |
+| `NUXT_FONTS_DISABLE_REMOTE` | 默认 `true`，跳过 Google Fonts 元数据请求；网络可用时可设为 `false` |
+| `NODE_VERSION` / `GO_VERSION` | 构建基础镜像版本 |
 
 ## 快速开始
 
@@ -184,7 +145,7 @@ WSL 模式只做 UI/订阅测试，不启用 TUN，地址为 `http://localhost:8
    sudo bash install-mihomo-bypass-router.sh
    ```
 
-   4 GB 内存以下建议先加 swap，或在 WSL/PC 上交叉构建后导入。
+   构建固定限制为 2 个 CPU、2 GB 内存（构建本身不额外使用 swap）。树莓派内存较小或同时运行其他服务时，建议先给系统加 swap。
 
 3. 如果树莓派有多个网口/Wi-Fi，脚本会优先选择有线接口。安装时注意看输出：
 
@@ -240,33 +201,16 @@ sudo bash install-mihomo-bypass-router.sh --tag metacubexd-server:test
 # 指定 mihomo 版本
 sudo bash install-mihomo-bypass-router.sh --mihomo-tag v1.19.27
 
-# 已构建好镜像，只启动
-sudo bash install-mihomo-bypass-router.sh --no-build
-
-# 加载预构建镜像包（树莓派常用）
-sudo bash install-mihomo-bypass-router.sh \
-  --archive metacubexd-server-pi.tar.gz \
-  --tag metacubexd-server:pi \
-  --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24
-
-# 使用外部镜像（GHCR 回退）
-sudo bash install-mihomo-bypass-router.sh \
-  --image ghcr.io/metacubex/metacubexd-server:latest
-
 # 手动指定 LAN
 sudo bash install-mihomo-bypass-router.sh \
   --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24
 
 # 写入静态 IP（重启生效，同时禁用 Wi-Fi）
 sudo bash install-mihomo-bypass-router.sh \
-  --archive metacubexd-server-pi.tar.gz \
-  --tag metacubexd-server:pi \
+  --tag metacubexd-server:local \
   --lan-ip 192.168.5.100 --lan-cidr 192.168.5.0/24 \
   --set-ip --interface eth0 --gateway 192.168.5.1 --dns 192.168.5.1 \
   --disable-wifi
-
-# 交叉构建（需要 buildx/QEMU）
-sudo bash install-mihomo-bypass-router.sh --platform linux/arm64
 ```
 
 查看全部参数：
@@ -275,36 +219,25 @@ sudo bash install-mihomo-bypass-router.sh --platform linux/arm64
 sudo bash install-mihomo-bypass-router.sh --help
 ```
 
-## 单独构建镜像
+## 构建资源限制
 
-```bash
-bash scripts/build-local-image.sh
-bash scripts/build-local-image.sh --tag metacubexd-server:test --no-cache
-bash scripts/build-local-image.sh --platform linux/arm64 \
-  --tag metacubexd-server:pi --save metacubexd-server-pi.tar.gz
+安装脚本在目标机上构建镜像时固定限制：
 
-# 树莓派交付包
-bash scripts/package-pi-image.sh
-bash scripts/package-pi-image.sh --skip-build
-```
+| 资源 | 限制 |
+| --- | --- |
+| CPU | 2 个核心（`cpu-quota=200000`，`cpu-period=100000`） |
+| 内存 | 2 GB（`memory=2g`，不额外使用 swap） |
+| Go 编译 | `GOMAXPROCS=2` |
+| Node 构建 | `--max-old-space-size=1536` |
+| pnpm | 子进程并发 2 |
 
-`package-pi-image.sh` 会生成：
-
-```text
-dist/metacubexd-pi-<metacubexd>-<mihomo>/
-├── install-mihomo-bypass-router.sh
-├── metacubexd-server-pi.tar.gz
-├── README-pi.md
-└── SHA256SUMS
-```
-
-以及同名的外层 `.tar.gz` 文件。
+Dockerfile 让 UI 构建阶段依赖内核构建阶段，两个重任务不会同时运行，避免 CPU/内存合计翻倍。构建完成后会运行 `mihomo -v` 校验。
 
 脚本会校验：
 
 - `mihomo/go.mod` 的 module 路径是 `github.com/metacubex/mihomo`
 - `metacubexd/pnpm-lock.yaml` 存在
-- 构建完成后运行 `mihomo -v`
+- `docker/Dockerfile.local` 存在
 
 ## 安装后配置
 
@@ -414,8 +347,6 @@ resolvectl query www.google.com
 
 注意：`--set-ip --dns` 仍然决定开机时 netplan/NetworkManager 里的静态 DNS，建议保留主路由作为兜底；host DNS timer 会在 mihomo 健康后覆盖运行时 DNS。若希望静态配置也直接指向 mihomo，可显式传 `--dns <LAN_IP>`。
 
-`--archive` 且从交付包目录运行时，安装成功并通过 host DNS 验证后会自动删除镜像包、外层 bundle 和安装脚本；加 `--no-cleanup` 可以保留现场。
-
 ### 5. 无人值守
 
 安装脚本会启用：
@@ -452,85 +383,33 @@ Dashboard 没有登录页。`CONTROL_TOKEN` 会注入页面，任何能打开 80
 
 ## 更新
 
-更新 Dashboard：
+更新 Dashboard 和 mihomo 内核后，在目标机上重新构建并执行覆盖安装：
 
 ```bash
 git -C metacubexd fetch --tags
 git -C metacubexd checkout v1.275.2
-```
 
-更新 mihomo 内核：
-
-```bash
 git -C mihomo fetch --tags
 git -C mihomo checkout v1.19.27   # 改成目标版本
-```
 
-重新构建并启动：
-
-```bash
 sudo bash install-mihomo-bypass-router.sh --rebuild
 ```
 
-### A/B 升级（推荐）
-
-新版镜像先加载到备用槽位，完成预检后切换；切换后宿主机自检 90 秒，失败自动回滚。
-
-```bash
-# 1. 上传新 bundle 到 Pi 后解压
-tar -xzf metacubexd-pi-<version>.tar.gz
-cd metacubexd-pi-<version>
-
-# 2. 校验
-sha256sum -c SHA256SUMS
-
-# 3. 后台执行 A/B 升级（SSH 断开也会继续）
-sudo bash aio-ab-upgrade.sh \
-  --archive metacubexd-server-pi.tar.gz --detach
-
-# 4. 查看进度
-sudo journalctl -u metacubexd-ab-upgrade -f
-cat /opt/metacubexd/ab/active-slot
-```
-
-自检内容：控制面健康、内核 running/PID 稳定、TUN `Meta`、`ip rule` 9000/9001/9002、
-`table 2022`、DNS fake-ip、代理 204、独立 netns 客户端真实路径、provider 节点数、关键错误日志。
-30 秒 warm-up 后连续 9 次采样全部通过才算成功；连续 3 次失败或出现 fatal 日志会回滚。
-
-升级前会备份 `.env`、compose 和数据卷到 `/opt/metacubexd/backups/pre-upgrade-*.tar.gz`。
-回滚使用旧槽位镜像 + 备份数据；如果升级中掉电/重启，`metacubexd-upgrade-recover.service`
-会在开机时检测未完成标记并自动回滚。
-
-只验证当前部署、不切换：
-
-```bash
-sudo /opt/metacubexd/aio-ab-upgrade.sh --self-test-only
-```
-
-### 传统覆盖升级（仅首次安装或 A/B 不可用时）
-
-保留已有 `.env` 和 `metacubexd-data` 卷，直接加载新镜像并重建容器：
-
-```bash
-sudo bash install-mihomo-bypass-router.sh \
-  --archive metacubexd-server-pi.tar.gz \
-  --tag metacubexd-server:pi \
-  --lan-ip 192.168.5.100 \
-  --lan-cidr 192.168.5.0/24
-```
-
-- 旧镜像会保存为 `metacubexd-server:pi.previous`
-- 不会删除 `/data` 卷
-- 不要在升级时执行 `docker compose down -v` 或 `docker volume rm`
+- 保留 `/opt/metacubexd/.env` 和 `metacubexd-data` 卷
+- 旧镜像会标记为 `metacubexd-server:local.previous`
+- 新镜像在目标机现场构建，固定限制为 2 核 / 2 GB
+- 不会自动升级，需要手动执行
 
 手动回滚：
 
 ```bash
 sudo docker rm -f metacubexd
-sudo docker tag metacubexd-server:pi.previous metacubexd-server:pi
+sudo docker tag metacubexd-server:local.previous metacubexd-server:local
 cd /opt/metacubexd
 sudo docker compose up -d --force-recreate
 ```
+
+如果安装时用了自定义 `--tag`，回滚命令里的镜像名也要换成对应 tag。
 
 ## 排错
 
@@ -599,21 +478,14 @@ geox-url:
 - 配置文件页显示 `AIO Router` 为当前激活，而不是某个机场订阅
 - `systemctl status metacubexd-forward.timer` 正常
 
-## CI
+## CI 与发布
 
 GitHub Actions 工作流：
 
 | 工作流 | 触发 | 内容 |
 | --- | --- | --- |
-| `ci.yml` | push / PR / 手动 | preflight、ShellCheck、Actionlint、amd64 构建、arm64 Pi 交付包、镜像 smoke test |
-| `release.yml` | `v*` tag / 手动 | 构建 Pi 交付包并附加到 GitHub Release |
-
-CI 产物：
-
-```text
-metacubexd-pi-<github-sha>-<run_attempt>/
-  metacubexd-pi-1.275.2-v1.19.27.tar.gz
-```
+| `ci.yml` | push / PR / 手动 | preflight、ShellCheck、Actionlint、amd64 构建、镜像 smoke test |
+| `release.yml` | `v*` tag / 手动 | 仅创建 GitHub Release 和更新说明，不构建或上传镜像 |
 
 发布示例：
 
@@ -622,5 +494,10 @@ git tag v1.275.2-mihomo-v1.19.27
 git push origin v1.275.2-mihomo-v1.19.27
 ```
 
-如果需要把多架构镜像推送到 GHCR，可以在 release workflow 中增加
-`docker/build-push-action` 和 `packages: write` 权限。
+推送 tag 后只会生成 release 页面和更新说明，不附带镜像。升级时在目标机拉取源码后重新运行安装脚本：
+
+```bash
+git pull
+git submodule update --init --recursive
+sudo bash install-mihomo-bypass-router.sh --rebuild
+```

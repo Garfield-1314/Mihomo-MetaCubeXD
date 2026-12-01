@@ -64,57 +64,23 @@ jobs:
 
       - name: Build local amd64 image
         env:
-          TARGET_PLATFORM: linux/amd64
           NUXT_FONTS_DISABLE_REMOTE: 'true'
-          BUILDX_CACHE_FROM: type=gha,scope=ci-amd64
-          BUILDX_CACHE_TO: type=gha,mode=max,scope=ci-amd64
-        run: bash scripts/build-local-image.sh --tag metacubexd-server:ci-amd64
+        run: |
+          MIHOMO_VERSION=$(git -C mihomo describe --tags --always)
+          METACUBEXD_VERSION=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' \
+            metacubexd/package.json | head -n1)
+          METACUBEXD_VERSION=${METACUBEXD_VERSION:-dev}
+          docker buildx build --load \
+            --platform linux/amd64 \
+            --build-arg TARGETARCH=amd64 \
+            --build-arg "MIHOMO_VERSION=$MIHOMO_VERSION" \
+            --build-arg "METACUBEXD_VERSION=$METACUBEXD_VERSION" \
+            --build-arg "NUXT_FONTS_DISABLE_REMOTE=$NUXT_FONTS_DISABLE_REMOTE" \
+            --cache-from type=gha,scope=ci-amd64 \
+            --cache-to type=gha,mode=max,scope=ci-amd64 \
+            -f docker/Dockerfile.local \
+            -t metacubexd-server:ci-amd64 \
+            .
 
       - name: Smoke test amd64 image
         run: bash scripts/smoke-test-image.sh metacubexd-server:ci-amd64
-
-  build-pi:
-    needs: lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          submodules: recursive
-
-      - uses: docker/setup-qemu-action@v4
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Build Raspberry Pi bundle
-        env:
-          NUXT_FONTS_DISABLE_REMOTE: 'true'
-          BUILDX_CACHE_FROM: type=gha,scope=ci-arm64
-          BUILDX_CACHE_TO: type=gha,mode=max,scope=ci-arm64
-        run: bash scripts/package-pi-image.sh --tag metacubexd-server:pi
-
-      - name: Smoke test arm64 image
-        run: bash scripts/smoke-test-image.sh --platform linux/arm64 metacubexd-server:pi
-
-      - name: Verify bundled checksums
-        run: |
-          cd dist
-          for dir in metacubexd-pi-*/; do
-            (cd "$dir" && sha256sum -c SHA256SUMS)
-          done
-
-      - name: Ensure no outer sha256 assets
-        run: |
-          if compgen -G "dist/*.sha256" >/dev/null; then
-            echo "outer .sha256 assets are no longer published" >&2
-            exit 1
-          fi
-
-      - name: Upload Pi bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: metacubexd-pi-${{ github.sha }}-${{ github.run_attempt }}
-          path: dist/*.tar.gz
-          if-no-files-found: error
-          retention-days: 14

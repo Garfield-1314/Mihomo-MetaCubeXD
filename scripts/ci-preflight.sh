@@ -16,8 +16,7 @@ for path in \
   install-mihomo-bypass-router.sh \
   docker/Dockerfile.local \
   docker/patch-offline-fonts.mjs \
-  scripts/build-local-image.sh \
-  scripts/package-pi-image.sh \
+  scripts/ci-preflight.sh \
   metacubexd/pnpm-lock.yaml \
   metacubexd/package.json \
   mihomo/go.mod; do

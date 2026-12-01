@@ -1,6 +1,20 @@
 # 更新日志
 
-记录 Mihomo-MetaCubeXD 在树莓派旁路由、安装脚本、交付包和发布流程上的变更。
+记录 Mihomo-MetaCubeXD 在树莓派旁路由、安装脚本、镜像构建和发布流程上的变更。
+
+## 未发布
+
+### 变更
+
+- 不再发布预构建镜像；安装脚本始终在部署目标机上从源码构建。
+- 删除历史 GitHub Release 中的镜像附件；Release 页面和 tag 保留，仅提供更新说明。
+- Release workflow 不再构建或上传交付包，只生成 release notes。
+- 安装脚本内联 Docker 构建逻辑，删除 `scripts/build-local-image.sh`、`scripts/package-pi-image.sh` 和 `scripts/aio-ab-upgrade.sh`。
+- 移除 `--image`、`--archive`、`--no-build`、`--platform`、`--no-cleanup`，只保留源码构建路径。
+- 移除 A/B 升级和 `metacubexd-upgrade-recover.service`；安装时自动清理旧版残留。
+- 构建固定限制为 2 个 CPU、2 GB 内存；Go、Node 和 pnpm 的内部并发同步限制。
+- CI 移除 arm64 Pi 打包任务，amd64 构建改为 workflow 内联 buildx。
+- README 更新为纯源码部署与手动回滚说明。
 
 ## v1.275.2-mihomo-v1.19.27-r2.2（2026-12-01）
 
@@ -91,7 +105,7 @@
 - [ ] 增加 `sniffer`，从 TLS SNI 恢复域名，处理客户端使用自有 DNS 的情况。
 - [ ] 分流规则增加 `GEOSITE,CN,DIRECT`，减少 DNS 解析结果导致的误判。
 - [ ] 新增 `scripts/verify-pi.sh`，一键验证宿主机 DNS、TUN、容器、timer 和外部客户端。
-- [ ] 增加 `--archive` 校验失败的自动化测试，覆盖缺失 `SHA256SUMS` 和校验不通过两种场景。
+- [ ] 增加构建资源限制（2 CPU / 2 GB）的自动化验证。
 
 ### 运维
 
@@ -102,10 +116,10 @@
 
 ### 发布与文档
 
-- [ ] 合并当前分支后打新 tag，发布包含宿主机 DNS 修复的版本。
-- [ ] 在 README 中说明：没有外层 `.sha256` 时，可用 GitHub 资产摘要或包内 `SHA256SUMS` 校验。
+- [ ] 合并当前分支后打新 tag，确认 release 只生成更新说明、不附带镜像。
+- [ ] 在 README 中说明构建资源限制和构建失败排查。
 - [ ] 补充 fake-ip `ping` 与真实连通性的区别，以及 `LAN_IP`、网关、DNS 的拓扑说明。
-- [ ] 补充 host DNS、`--no-host-dns`、`--no-cleanup` 和回滚流程的排错文档。
+- [ ] 补充 host DNS、`--no-host-dns` 和回滚流程的排错文档。
 
 ## v1.275.2-mihomo-v1.19.27
 

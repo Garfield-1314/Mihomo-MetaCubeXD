@@ -1,5 +1,7 @@
 name: release
 
+# Releases only publish notes. Images are built locally by users from source.
+
 on:
   push:
     tags:
@@ -19,55 +21,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release-pi:
+  release-notes:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-          fetch-depth: 0
-          submodules: recursive
-
-      - uses: docker/setup-qemu-action@v4
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Preflight pinned sources
-        run: bash scripts/ci-preflight.sh
-
-      - name: Build Raspberry Pi bundle
-        env:
-          NUXT_FONTS_DISABLE_REMOTE: 'true'
-          BUILDX_CACHE_FROM: type=gha,scope=release-arm64
-          BUILDX_CACHE_TO: type=gha,mode=max,scope=release-arm64
-        run: bash scripts/package-pi-image.sh --tag metacubexd-server:pi
-
-      - name: Smoke test arm64 image
-        run: bash scripts/smoke-test-image.sh --platform linux/arm64 metacubexd-server:pi
-
-      - name: Verify bundled checksums
-        run: |
-          cd dist
-          for dir in metacubexd-pi-*/; do
-            (cd "$dir" && sha256sum -c SHA256SUMS)
-          done
-
-      - name: Ensure no outer sha256 assets
-        run: |
-          if compgen -G "dist/*.sha256" >/dev/null; then
-            echo "outer .sha256 assets are no longer published" >&2
-            exit 1
-          fi
-
-      - name: Publish release assets
+      - name: Publish release notes
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: MetaCubeXD Pi ${{ github.event.inputs.tag || github.ref_name }}
+          name: MetaCubeXD ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: dist/*.tar.gz

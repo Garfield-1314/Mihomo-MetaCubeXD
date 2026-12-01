@@ -17,18 +17,21 @@ ARG BASE_REGISTRY=docker.io
 ARG APK_MIRROR=
 
 # ---- Stage 1: build the mihomo kernel from the local submodule ----
-# Build tools run on the builder platform; Go cross-compiles to TARGETARCH.
-FROM --platform=$BUILDPLATFORM ${BASE_REGISTRY}/library/golang:${GO_VERSION}-alpine AS kernel
+# Build tools run natively on the machine that deploys the image.
+FROM ${BASE_REGISTRY}/library/golang:${GO_VERSION}-alpine AS kernel
 
 ARG TARGETARCH=amd64
 ARG MIHOMO_VERSION=v1.19.27
 ARG GOPROXY=https://proxy.golang.org,direct
+# Keep compilation within the 2-CPU build budget.
+ARG GOMAXPROCS=2
 
 ENV GOPROXY=${GOPROXY}
+ENV GOMAXPROCS=${GOMAXPROCS}
 
 # The official golang:alpine image already ships ca-certificates. `git` is not
 # required because the build disables VCS stamping and Go modules come from
-# GOPROXY. Keeping this stage network-free makes arm64 cross-builds reliable.
+# GOPROXY. Keeping this stage network-free keeps native builds reproducible.
 WORKDIR /src/mihomo
 COPY mihomo/ ./
 
@@ -45,13 +48,16 @@ RUN set -eux; \
       -o /out/mihomo .
 
 # ---- Stage 2: build the dashboard UI and the Nitro control server ----
-# The UI/server build runs on the builder platform, not under QEMU.
-FROM --platform=$BUILDPLATFORM ${BASE_REGISTRY}/library/node:${NODE_VERSION}-alpine AS builder
+FROM ${BASE_REGISTRY}/library/node:${NODE_VERSION}-alpine AS builder
 
 ARG NPM_REGISTRY=https://registry.npmjs.org/
 ARG APK_MIRROR=
 # Skip the remote Google Fonts metadata fetch for offline/local builds.
 ARG NUXT_FONTS_DISABLE_REMOTE=true
+# Keep the Node/pnpm build within the 2-GB/2-CPU build budget.
+ARG NODE_MAX_OLD_SPACE_MB=1536
+ARG PNPM_CHILD_CONCURRENCY=2
+ARG GOMAXPROCS=2
 
 ENV PNPM_HOME=/pnpm \
     PATH=/pnpm:$PATH \
@@ -60,9 +66,17 @@ ENV PNPM_HOME=/pnpm \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0 \
     npm_config_registry=${NPM_REGISTRY} \
     COREPACK_NPM_REGISTRY=${NPM_REGISTRY} \
-    NUXT_FONTS_DISABLE_REMOTE=${NUXT_FONTS_DISABLE_REMOTE}
+    NUXT_FONTS_DISABLE_REMOTE=${NUXT_FONTS_DISABLE_REMOTE} \
+    NODE_OPTIONS=--max-old-space-size=${NODE_MAX_OLD_SPACE_MB} \
+    UV_THREADPOOL_SIZE=2 \
+    GOMAXPROCS=${GOMAXPROCS}
 
 WORKDIR /repo
+
+# Depend on the kernel stage so the two resource-heavy stages never run at the
+# same time. With per-step 2-CPU/2-GB limits this keeps the build aggregate
+# within the same budget instead of doubling it.
+COPY --from=kernel /out/mihomo /tmp/mihomo-built
 
 RUN npm config set registry "$NPM_REGISTRY" && corepack enable
 
@@ -90,7 +104,7 @@ RUN if [ "$NUXT_FONTS_DISABLE_REMOTE" = "true" ]; then \
 
 RUN node /tmp/patch-aio-config.mjs
 
-RUN pnpm install --frozen-lockfile
+RUN pnpm install --frozen-lockfile --child-concurrency=${PNPM_CHILD_CONCURRENCY}
 RUN pnpm --filter @metacubexd/ui generate
 # The AIO server injects CONTROL_TOKEN / backend URL / Clash secret through
 # the dynamic /config.js route. Remove the client-side placeholder so the
