@@ -85,6 +85,7 @@ Options:
   --node-version VER    Node base image version (default: $NODE_VERSION)
   --go-version VER      Go base image version (default: $GO_VERSION)
   --rebuild             Rebuild without Docker layer cache
+  --cn                  Use China mirrors for base images, apk, Go and npm
   --lan-ip IP           Override the LAN IP used in URLs and CORS
   --lan-cidr CIDR       Override the LAN CIDR excluded from TUN
   --set-ip              Write a persistent static-IP config (applies on reboot)
@@ -100,7 +101,8 @@ Options:
 Environment:
   APP_DIR, IMAGE_TAG, MIHOMO_TAG, NODE_VERSION, GO_VERSION,
   BASE_REGISTRY, APK_MIRROR, GOPROXY, NPM_REGISTRY,
-  NUXT_FONTS_DISABLE_REMOTE, LAN_IP, LAN_CIDR, LAN_IFACE,
+  NUXT_FONTS_DISABLE_REMOTE, SKIP_REGISTRY_CHECK,
+  LAN_IP, LAN_CIDR, LAN_IFACE,
   DATA_VOLUME, NET_IFACE, NET_GATEWAY, NET_DNS, TZ,
   ROUTER_MODE, TUN_STACK, HOST_DNS
 EOF
@@ -130,6 +132,13 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rebuild)
       NO_CACHE=1
+      shift
+      ;;
+    --cn)
+      BASE_REGISTRY=docker.m.daocloud.io
+      APK_MIRROR=https://mirrors.aliyun.com
+      GOPROXY=https://goproxy.cn,direct
+      NPM_REGISTRY=https://registry.npmmirror.com
       shift
       ;;
     --lan-ip)
@@ -543,6 +552,13 @@ fi
 METACUBEXD_VERSION=$(sed -n 's/^[[:space:]]*"version": "\([^"]*\)".*/\1/p' \
   "$REPO_DIR/metacubexd/package.json" | head -n1)
 METACUBEXD_VERSION=${METACUBEXD_VERSION:-dev}
+
+# Fail fast when Docker Hub is blocked instead of waiting for the builder to
+# time out. --cn switches to mirrors; SKIP_REGISTRY_CHECK=1 bypasses the probe.
+if [[ "$BASE_REGISTRY" == "docker.io" && "${SKIP_REGISTRY_CHECK:-0}" != "1" ]] &&
+  ! curl -sS --max-time 8 https://registry-1.docker.io/v2/ >/dev/null 2>&1; then
+  die "Docker Hub is unreachable. Re-run with --cn (China mirrors), set BASE_REGISTRY to a reachable mirror, or set SKIP_REGISTRY_CHECK=1 to skip this check."
+fi
 
 BUILD_ARGS=(
   --build-arg "TARGETARCH=$HOST_ARCH"

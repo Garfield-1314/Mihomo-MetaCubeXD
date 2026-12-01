@@ -70,15 +70,31 @@ metacubexd v1.275.2 ─pnpm──┘
 
 ### 国内网络
 
-Docker Hub 不可达时，可以用镜像站和国内代理构建。所有变量都直接传给安装脚本：
+Docker Hub 不可达时，直接加 `--cn`：
+
+```bash
+sudo bash install-mihomo-bypass-router.sh --cn
+```
+
+`--cn` 会设置：
+
+- `BASE_REGISTRY=docker.m.daocloud.io`
+- `APK_MIRROR=https://mirrors.aliyun.com`
+- `GOPROXY=https://goproxy.cn,direct`
+- `NPM_REGISTRY=https://registry.npmmirror.com`
+
+也可以显式传入单个变量覆盖：
 
 ```bash
 sudo env \
   BASE_REGISTRY=docker.m.daocloud.io \
   GOPROXY=https://goproxy.cn,direct \
   NPM_REGISTRY=https://registry.npmmirror.com \
+  APK_MIRROR=https://mirrors.aliyun.com \
   bash install-mihomo-bypass-router.sh
 ```
+
+使用默认 `BASE_REGISTRY=docker.io` 时，安装脚本会先探测 Docker Hub；8 秒内不可达会直接退出并提示使用 `--cn`。如果 Docker 走了代理但 `curl` 不走，可以设置 `SKIP_REGISTRY_CHECK=1` 跳过探测。
 
 参数说明：
 
@@ -90,6 +106,7 @@ sudo env \
 | `NPM_REGISTRY` | pnpm / npm 包源 |
 | `NUXT_FONTS_DISABLE_REMOTE` | 默认 `true`，跳过 Google Fonts 元数据请求；网络可用时可设为 `false` |
 | `NODE_VERSION` / `GO_VERSION` | 构建基础镜像版本 |
+| `SKIP_REGISTRY_CHECK` | 设为 `1` 时跳过 Docker Hub 连通性探测 |
 
 ## 快速开始
 
