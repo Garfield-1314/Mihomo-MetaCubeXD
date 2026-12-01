@@ -35,12 +35,14 @@ GO_VERSION=${GO_VERSION:-1.26}
 # TUN + DNS + forwarding configured automatically. WSL is test-only.
 TUN_STACK=${TUN_STACK:-gvisor}
 ROUTER_MODE=${ROUTER_MODE:-1}
-# Point the host's own resolver at mihomo once the container is healthy. This
-# keeps host tools (ping/curl/apt) from using the polluted main-router DNS.
+# Host resolver management is opt-in (--host-dns). By default the Pi keeps
+# the DHCP-provided resolver: pointing it at mihomo before the first
+# subscription exists leaves the host unable to resolve anything, which also
+# blocks the server-side subscription import (chicken-and-egg).
 if [[ -n "${HOST_DNS:-}" ]]; then
   HOST_DNS_SET=1
 else
-  HOST_DNS=1
+  HOST_DNS=0
   HOST_DNS_SET=0
 fi
 CLEANUP=${CLEANUP:-1}
@@ -90,7 +92,7 @@ Options:
   --interface IFACE     Interface for --set-ip (default: auto-detect)
   --gateway IP          Gateway for --set-ip (default: current default route)
   --dns IP              DNS server for --set-ip (default: gateway)
-  --host-dns            Point the host resolver at mihomo (default in router mode)
+  --host-dns            Point the host resolver at mihomo (opt-in; off by default)
   --no-host-dns         Leave the host resolver untouched
   --no-cleanup          Keep the image archive and installer after a successful install
   --disable-wifi        Disable Wi-Fi persistently when --set-ip is used
@@ -213,7 +215,7 @@ done
 
 case "$HOST_DNS" in
   0|1) ;;
-  *) HOST_DNS=1 ;;
+  *) HOST_DNS=0 ;;
 esac
 case "$CLEANUP" in
   0|1) ;;
@@ -559,22 +561,25 @@ read_env_value() {
 
 if [[ "$HOST_DNS_SET" == 0 ]]; then
   HOST_DNS=$(read_env_value HOST_DNS)
-  HOST_DNS=${HOST_DNS:-1}
+  HOST_DNS=${HOST_DNS:-0}
 fi
 if [[ "$IS_WSL" == true ]]; then
   HOST_DNS=0
 fi
 case "$HOST_DNS" in
   0|1) ;;
-  *) HOST_DNS=1 ;;
+  *) HOST_DNS=0 ;;
 esac
 
 CONTROL_TOKEN=${CONTROL_TOKEN:-$(read_env_value CONTROL_TOKEN)}
+# The Clash API secret is opt-in: the dashboard is unauthenticated anyway, and a
+# rotating secret invalidates every saved browser backend on reinstall. The
+# default is no secret (LAN-only deployments); export CLASH_SECRET=... to
+# require one.
 CLASH_SECRET=${CLASH_SECRET:-$(read_env_value CLASH_SECRET)}
 TZ=${TZ:-$(read_env_value TZ)}
 TZ=${TZ:-Asia/Shanghai}
 CONTROL_TOKEN=${CONTROL_TOKEN:-$(openssl rand -hex 32)}
-CLASH_SECRET=${CLASH_SECRET:-$(openssl rand -hex 32)}
 
 # A/B upgrade slots. Keep an existing active slot across installer re-runs;
 # upgrades themselves go through aio-ab-upgrade.sh, not this installer.
@@ -1038,6 +1043,7 @@ install_router_units() {
 ROUTER_IFACE=$iface
 LAN_IFACE=$iface
 LAN_IP=$LAN_IP
+LAN_CIDR=$LAN_CIDR
 NET_GATEWAY=$NET_GATEWAY
 APP_DIR=$APP_DIR
 EOF
@@ -1058,6 +1064,20 @@ add_rule() {
 }
 add_rule -i "$IFACE" -o Meta -j ACCEPT
 add_rule -i Meta -o "$IFACE" -j ACCEPT
+
+# Traffic mihomo cannot proxy is routed around the TUN: ICMP has no proxy
+# representation, and UDP cannot ride vless/ws nodes. Both leave via the main
+# table, so they need forwarding + NAT to keep LAN clients working.
+add_rule -i "$IFACE" -o "$IFACE" -j ACCEPT
+
+LAN_CIDR=${LAN_CIDR:-}
+if [ -n "$LAN_CIDR" ]; then
+  iptables -t nat -C POSTROUTING -s "$LAN_CIDR" ! -d "$LAN_CIDR" -o "$IFACE" -j MASQUERADE 2>/dev/null ||
+    iptables -t nat -A POSTROUTING -s "$LAN_CIDR" ! -d "$LAN_CIDR" -o "$IFACE" -j MASQUERADE
+fi
+
+ip rule show | grep -q '^8888:' || ip rule add pref 8888 ipproto icmp lookup main
+ip rule show | grep -q '^8889:' || ip rule add pref 8889 ipproto udp lookup main
 EOF
   chmod 0755 /usr/local/sbin/metacubexd-forward.sh
 
@@ -1307,7 +1327,13 @@ EOF
 
   systemctl daemon-reload
   systemctl enable --now metacubexd-forward.timer || warn "could not enable forwarding timer"
+  # Apply the rules now instead of waiting for the first timer tick: LAN clients
+  # need forwarding, NAT and the ICMP/UDP bypass as soon as the install ends.
+  systemctl start metacubexd-forward.service || warn "could not apply forwarding rules"
   systemctl enable --now metacubexd-health.timer || warn "could not enable health timer"
+  # Anchor OnUnitActiveSec now; otherwise a re-created timer has no next
+  # elapse until the next boot.
+  systemctl start metacubexd-health.service || warn "could not run the health check"
   systemctl enable --now metacubexd-backup.timer || warn "could not enable backup timer"
   if [[ -f /etc/systemd/system/metacubexd-upgrade-recover.service ]]; then
     systemctl enable metacubexd-upgrade-recover.service ||
@@ -1433,7 +1459,11 @@ else
   echo "Open the dashboard: http://${LAN_IP}:8080"
   echo "The Clash API endpoint is http://${LAN_IP}:9090"
 fi
-echo "Clash API secret: $CLASH_SECRET"
+if [[ -n "$CLASH_SECRET" ]]; then
+  echo "Clash API secret: $CLASH_SECRET"
+else
+  echo "Clash API secret: (none - unauthenticated on the LAN)"
+fi
 echo
 if [[ "$IS_WSL" != true ]]; then
   echo "Bypass-router setup:"

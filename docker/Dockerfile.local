@@ -120,6 +120,13 @@ COPY --from=builder /repo/packages/ui/.output/public ./ui-dist
 COPY --from=kernel /out/mihomo /usr/local/bin/mihomo
 COPY metacubexd/apps/server/docker-entrypoint.sh /docker-entrypoint.sh
 
+# Geodata for offline validation: `mihomo -t` must not download
+# country.mmdb from GitHub. /data is a volume, so Docker seeds a fresh
+# volume from the image; the boot plugin also restores it into an existing
+# volume from /opt/aio/geodata.
+COPY docker/assets/country.mmdb /opt/aio/geodata/country.mmdb
+COPY docker/assets/country.mmdb /data/country.mmdb
+
 RUN chmod +x /docker-entrypoint.sh /usr/local/bin/mihomo
 
 ENV NODE_ENV=production \
